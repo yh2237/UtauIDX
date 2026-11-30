@@ -49,8 +49,7 @@ type modelWeights struct {
 	mu         sync.RWMutex
 	cpuMu      sync.Mutex
 	cpuGate    chan struct{}
-	cpuIdle    []*gpuState
-	cpuAll     []*gpuState
+	cpuState   *gpuState
 	file       *autograd.SafeTensorFile
 	prefix     string
 	states     map[tensor.Device]*gpuState
@@ -60,13 +59,35 @@ type modelWeights struct {
 
 type gpuState struct {
 	device  tensor.Device
+	mu      sync.RWMutex
 	weights map[string]*autograd.Tensor
 }
 
+func (s *gpuState) getWeight(name string) *autograd.Tensor {
+	s.mu.RLock()
+	w := s.weights[name]
+	s.mu.RUnlock()
+	return w
+}
+
+func (s *gpuState) storeWeight(name string, w *autograd.Tensor) *autograd.Tensor {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if existing := s.weights[name]; existing != nil {
+		w.Close()
+		return existing
+	}
+	s.weights[name] = w
+	return w
+}
+
 func (s *gpuState) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, w := range s.weights {
 		w.Close()
 	}
+	s.weights = nil
 }
 
 func openWeights(path, probe string, prefixes ...string) (*modelWeights, error) {
@@ -95,11 +116,11 @@ func (m *modelWeights) Close() error {
 	for _, state := range m.states {
 		state.close()
 	}
-	for _, state := range m.cpuAll {
-		state.close()
+	if m.cpuState != nil {
+		m.cpuState.close()
 	}
 	m.states = nil
-	m.cpuAll, m.cpuIdle = nil, nil
+	m.cpuState = nil
 	return m.file.Close()
 }
 
@@ -176,25 +197,17 @@ func (m *modelWeights) run(device tensor.Device, frames int, forward func(*infer
 		var state *gpuState
 		if device == tensor.CPU {
 			m.cpuGate <- struct{}{}
+			defer func() { <-m.cpuGate }()
 			m.cpuMu.Lock()
-			if n := len(m.cpuIdle); n > 0 {
-				state = m.cpuIdle[n-1]
-				m.cpuIdle = m.cpuIdle[:n-1]
-			} else {
-				state = &gpuState{device, make(map[string]*autograd.Tensor)}
-				m.cpuAll = append(m.cpuAll, state)
+			if m.cpuState == nil {
+				m.cpuState = &gpuState{device: device, weights: make(map[string]*autograd.Tensor)}
 			}
+			state = m.cpuState
 			m.cpuMu.Unlock()
-			defer func() {
-				m.cpuMu.Lock()
-				m.cpuIdle = append(m.cpuIdle, state)
-				m.cpuMu.Unlock()
-				<-m.cpuGate
-			}()
 		} else {
 			state = m.states[device]
 			if state == nil {
-				state = &gpuState{device, make(map[string]*autograd.Tensor)}
+				state = &gpuState{device: device, weights: make(map[string]*autograd.Tensor)}
 				m.states[device] = state
 			}
 		}
@@ -267,16 +280,14 @@ func (f *inference) read(name string) ([]float32, []int) {
 }
 
 func (f *inference) weight(name string, shape ...int) *autograd.Tensor {
-	if w := f.state.weights[name]; w != nil {
+	if w := f.state.getWeight(name); w != nil {
 		return w
 	}
 	values, actual := f.read(name)
 	if !slices.Equal(shape, actual) {
 		panic(fmt.Errorf("%s: shape %v, want %v", f.model.prefix+name, actual, shape))
 	}
-	w := f.upload(values, shape...)
-	f.state.weights[name] = w
-	return w
+	return f.state.storeWeight(name, f.upload(values, shape...))
 }
 
 func (f *inference) conv(x *autograd.Tensor, name string, in, out, kernel, stride, pad int, bias bool) *autograd.Tensor {

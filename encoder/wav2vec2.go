@@ -184,7 +184,7 @@ func (m *Wav2Vec2Encoder) positionalConv(f *inference, x *autograd.Tensor) *auto
 func (m *Wav2Vec2Encoder) positionalGroup(f *inference, group int) *autograd.Tensor {
 	const base = "encoder.pos_conv_embed.conv"
 	key := fmt.Sprintf("%s.group.%d", base, group)
-	if w := f.state.weights[key]; w != nil {
+	if w := f.state.getWeight(key); w != nil {
 		return w
 	}
 	c := m.config
@@ -207,13 +207,15 @@ func (m *Wav2Vec2Encoder) positionalGroup(f *inference, group int) *autograd.Ten
 		panic(fmt.Errorf("%s: invalid weight shape", base))
 	}
 	groupSize := channels * channels * kernel
+	var target *autograd.Tensor
 	for i := 0; i < c.PosGroups; i++ {
 		name := fmt.Sprintf("%s.group.%d", base, i)
-		if f.state.weights[name] == nil {
-			f.state.weights[name] = f.upload(values[i*groupSize:(i+1)*groupSize], channels, channels, kernel)
+		w := f.state.storeWeight(name, f.upload(values[i*groupSize:(i+1)*groupSize], channels, channels, kernel))
+		if i == group {
+			target = w
 		}
 	}
-	return f.state.weights[key]
+	return target
 }
 
 func positionalWeights(v, g []float32, shape []int, width, channels, kernel int) []float32 {

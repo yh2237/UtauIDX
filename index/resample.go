@@ -5,12 +5,20 @@ import (
 	"sync"
 )
 
+const (
+	maxCachedKernelElements  = 4 << 20
+	maxCachedResampleKernels = 32
+)
+
 type resampleKernel struct {
 	orig, newRate, width, length int
-	values []float32
+	values                       []float32
 }
 
-var resampleKernels sync.Map
+var (
+	resampleKernelsMu sync.RWMutex
+	resampleKernels   = make(map[[2]int]resampleKernel)
+)
 
 func resample(input []float32, from, to int) []float32 {
 	if from <= 0 || to <= 0 || len(input) == 0 {
@@ -19,11 +27,7 @@ func resample(input []float32, from, to int) []float32 {
 	if from == to {
 		return append([]float32(nil), input...)
 	}
-	key := [2]int{from, to}
-	loaded, _ := resampleKernels.LoadOrStore(key, sync.OnceValue(func() resampleKernel {
-		return newResampleKernel(from, to)
-	}))
-	kernel := loaded.(func() resampleKernel)()
+	kernel := getResampleKernel(from, to)
 	outLength := (kernel.newRate*len(input) + kernel.orig - 1) / kernel.orig
 	out := make([]float32, outLength)
 	for q := range out {
@@ -40,6 +44,25 @@ func resample(input []float32, from, to int) []float32 {
 		out[q] = sum
 	}
 	return out
+}
+
+func getResampleKernel(from, to int) resampleKernel {
+	key := [2]int{from, to}
+	resampleKernelsMu.RLock()
+	kernel, ok := resampleKernels[key]
+	resampleKernelsMu.RUnlock()
+	if ok {
+		return kernel
+	}
+	kernel = newResampleKernel(from, to)
+	if len(kernel.values) <= maxCachedKernelElements {
+		resampleKernelsMu.Lock()
+		if _, exists := resampleKernels[key]; !exists && len(resampleKernels) < maxCachedResampleKernels {
+			resampleKernels[key] = kernel
+		}
+		resampleKernelsMu.Unlock()
+	}
+	return kernel
 }
 
 func newResampleKernel(from, to int) resampleKernel {
