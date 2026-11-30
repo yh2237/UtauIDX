@@ -73,9 +73,26 @@ func QuantizeRoundTrip(values []float32, dims int) []float32 {
 }
 
 func normalizedChannel(values []float32, frames, dims int) []float32 {
-	values = worldcodec.NormalizeRows(values, frames, dims)
-	values = QuantizeRoundTrip(values, dims)
-	normalizeChannelRows(values, dims)
+	if frames <= 0 || dims <= 0 || len(values) < frames*dims {
+		return nil
+	}
+	for f := range frames {
+		row := values[f*dims : (f+1)*dims]
+		worldcodec.NormalizeInto(row, row)
+		var peak float32
+		for _, value := range row {
+			if absolute := float32(math.Abs(float64(value))); absolute > peak {
+				peak = absolute
+			}
+		}
+		if peak != 0 {
+			scale := max(peak/127, math.SmallestNonzeroFloat32)
+			for i, value := range row {
+				row[i] = float32(int8(math.Round(float64(value/scale)))) * scale
+			}
+		}
+		worldcodec.NormalizeInto(row, row)
+	}
 	return values
 }
 

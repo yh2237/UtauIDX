@@ -311,7 +311,7 @@ func (idx *Index) computeStatistics() {
 	}
 	idx.F0Median = worldcodec.Percentile(positive, 50)
 	idx.computeDerived()
-	idx.C35 = c35ForWorldData(idx.Spectrum, idx.F0, revMask)
+	idx.C35 = computeC35Masked(idx.Spectrum, idx.Voiced, revMask)
 	idx.GlitchPenalty = ComputeGlitchPenalties(idx.F0, idx.Aperiodicity, idx.APBands, idx.Voiced, idx.FileID, idx.F0Median)
 }
 

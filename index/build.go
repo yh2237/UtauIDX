@@ -17,7 +17,6 @@ import (
 	"github.com/yh2237/UtauIDX/internal/worldcodec"
 	"github.com/yh2237/UtauIDX/speechpool"
 	"github.com/yh2237/audiodsp/wav"
-	"github.com/yh2237/gograd/dsp"
 )
 
 type BuildOptions struct {
@@ -116,6 +115,40 @@ func BuildContext(ctx context.Context, entries []speechpool.Entry, world World, 
 	if err != nil {
 		return nil, err
 	}
+	var estimatedFrames int
+	for _, part := range results {
+		if part.Usable {
+			if part.UsableFrames > maxFrames-estimatedFrames {
+				return nil, errors.New("index: too many frames")
+			}
+			estimatedFrames += part.UsableFrames
+		}
+	}
+	if estimatedFrames > 0 {
+		for _, part := range results {
+			if part.Usable {
+				if n, ok := arrayLength(estimatedFrames, SubFrames*SpectrumDims, 4); ok {
+					idx.Spectrum = make([]float32, 0, n)
+				}
+				if part.APBands > 0 && part.APBands <= maxAPBands {
+					if n, ok := arrayLength(estimatedFrames, SubFrames*part.APBands, 4); ok {
+						idx.Aperiodicity = make([]float32, 0, n)
+					}
+				}
+				break
+			}
+		}
+		if n, ok := arrayLength(estimatedFrames, SubFrames, 4); ok {
+			idx.F0 = make([]float32, 0, n)
+		}
+		idx.FileID = make([]int32, 0, estimatedFrames)
+		idx.Position = make([]int32, 0, estimatedFrames)
+		for _, meta := range idx.Header.Channels {
+			if n, ok := arrayLength(estimatedFrames, meta.Dims, 4); ok {
+				idx.Channels[meta.ID] = make([]float32, 0, n)
+			}
+		}
+	}
 	for i, part := range results {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -157,9 +190,9 @@ func BuildContext(ctx context.Context, entries []speechpool.Entry, world World, 
 	for _, meta := range idx.Header.Channels {
 		idx.Channels[meta.ID] = normalizedChannel(idx.Channels[meta.ID], idx.Frames, meta.Dims)
 	}
-	idx.Spectrum = worldcodec.RoundToHalf(idx.Spectrum)
-	idx.Aperiodicity = worldcodec.RoundToHalf(idx.Aperiodicity)
-	idx.F0 = worldcodec.RoundToHalf(idx.F0)
+	worldcodec.RoundToHalfInPlace(idx.Spectrum)
+	worldcodec.RoundToHalfInPlace(idx.Aperiodicity)
+	worldcodec.RoundToHalfInPlace(idx.F0)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -182,6 +215,20 @@ func buildPipeline(ctx context.Context, entries []speechpool.Entry, world World,
 	results := make([]buildPart, total)
 	errs := make([]error, total)
 	workers := min(runtime.GOMAXPROCS(0), total)
+	encodeWorkers := 1
+	if workers > 1 {
+		parallel := true
+		for _, model := range models {
+			capability, ok := model.Encoder.(interface{ ParallelCPU() bool })
+			if !ok || !capability.ParallelCPU() {
+				parallel = false
+				break
+			}
+		}
+		if parallel && !encoder.AcceleratorAvailable() {
+			encodeWorkers = min(2, workers)
+		}
+	}
 	queue := make(chan analyzedRecording, min(8, max(2, workers)))
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -231,31 +278,37 @@ func buildPipeline(ctx context.Context, entries []speechpool.Entry, world World,
 		})
 	}
 	go func() { producers.Wait(); close(queue) }()
-	for item := range queue {
-		if workCtx.Err() != nil {
-			continue
-		}
-		if item.part.Usable {
-			results[item.i], errs[item.i] = encodeRecordingWithAudio(entries[item.i], item.part, item.audio, models, opts.Cache)
-			if errs[item.i] != nil {
-				errs[item.i] = fmt.Errorf("%s: %w", entries[item.i].Path, errs[item.i])
-				var need *encoder.NeedInference
-				if !errors.As(errs[item.i], &need) {
-					cancel()
+	var consumers sync.WaitGroup
+	for range encodeWorkers {
+		consumers.Go(func() {
+			for item := range queue {
+				if workCtx.Err() != nil {
+					continue
 				}
+				if item.part.Usable {
+					results[item.i], errs[item.i] = encodeRecordingWithAudio(entries[item.i], item.part, item.audio, models, opts.Cache)
+					if errs[item.i] != nil {
+						errs[item.i] = fmt.Errorf("%s: %w", entries[item.i].Path, errs[item.i])
+						var need *encoder.NeedInference
+						if !errors.As(errs[item.i], &need) {
+							cancel()
+						}
+					}
+				}
+				item.audio = nil
+				progressMu.Lock()
+				encodeDone++
+				if opts.StageProgress != nil {
+					opts.StageProgress("encode", encodeDone, total)
+				}
+				if opts.Progress != nil {
+					opts.Progress(encodeDone, total)
+				}
+				progressMu.Unlock()
 			}
-		}
-		item.audio = nil
-		progressMu.Lock()
-		encodeDone++
-		if opts.StageProgress != nil {
-			opts.StageProgress("encode", encodeDone, total)
-		}
-		if opts.Progress != nil {
-			opts.Progress(encodeDone, total)
-		}
-		progressMu.Unlock()
+		})
 	}
+	consumers.Wait()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -493,7 +546,7 @@ func (audio *recordingAudio) resample(rate int) []float32 {
 	if rate == audio.rate {
 		return input
 	}
-	return dsp.Resample(input, audio.rate, rate)
+	return resample(input, audio.rate, rate)
 }
 
 func loadOrExtractChannel(model buildEncoder, audio *recordingAudio, cache *PartCache) (ChannelPart, error) {
@@ -566,7 +619,8 @@ func analyzeWorld(world World, audio *recordingAudio, rate int, startMS, endMS f
 	if frames > maxFrames || !worldOK || !codeOK || len(spectrum) < worldLen || len(ap) < worldLen {
 		return WorldPart{}, errors.New("index: WORLD analysis rows do not match")
 	}
-	codec := worldcodec.New(rate, fftSize, SpectrumDims)
+	codec := worldcodec.Acquire(rate, fftSize, SpectrumDims)
+	defer worldcodec.Release(codec)
 	part := WorldPart{Rate: rate, FFTSize: fftSize, APBands: codec.APBands()}
 	codes := make([]float64, codeLen)
 	levels := make([]float64, rows)

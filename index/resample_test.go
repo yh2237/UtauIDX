@@ -1,0 +1,23 @@
+package index
+
+import (
+	"math"
+	"reflect"
+	"testing"
+
+	"github.com/yh2237/gograd/dsp"
+)
+
+func TestResampleMatchesDSP(t *testing.T) {
+	for _, rates := range [][2]int{{44100, 16000}, {48000, 16000}, {22050, 16000}, {16000, 44100}, {16000, 16000}} {
+		for _, length := range []int{1, 37, 319, 8001} {
+			input := make([]float32, length)
+			for i := range input {
+				input[i] = float32(math.Sin(float64(i) * .123))
+			}
+			if got, want := resample(input, rates[0], rates[1]), dsp.Resample(input, rates[0], rates[1]); !reflect.DeepEqual(got, want) {
+				t.Fatalf("resampling differs for %d to %d, %d samples", rates[0], rates[1], length)
+			}
+		}
+	}
+}
