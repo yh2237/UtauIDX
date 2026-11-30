@@ -2,6 +2,7 @@ package index
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -9,6 +10,8 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/yh2237/UtauIDX/encoder"
 	"github.com/yh2237/UtauIDX/internal/worldcodec"
@@ -18,10 +21,13 @@ import (
 )
 
 type BuildOptions struct {
-	TargetSampleRate int
-	Source, CacheKey string
-	Cache            *PartCache
-	Progress         func(done, total int)
+	TargetSampleRate      int
+	Source, CacheKey      string
+	Color, Tone, PoolMode string
+	Reversed              bool
+	Cache                 *PartCache
+	Progress              func(done, total int)
+	StageProgress         func(stage string, done, total int)
 }
 
 func RecordingSpan(regions []speechpool.Region, durMS float64) (start, end float64) {
@@ -63,6 +69,14 @@ type buildPart struct {
 }
 
 func Build(entries []speechpool.Entry, world World, encoders []encoder.Encoder, opts BuildOptions) (*Index, error) {
+	return BuildContext(context.Background(), entries, world, encoders, opts)
+}
+
+func BuildContext(ctx context.Context, entries []speechpool.Entry, world World, encoders []encoder.Encoder, opts BuildOptions) (*Index, error) {
+	started := time.Now()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if world == nil {
 		return nil, errors.New("index: nil WORLD analyzer")
 	}
@@ -70,7 +84,9 @@ func Build(entries []speechpool.Entry, world World, encoders []encoder.Encoder, 
 		return nil, errors.New("index: at least one encoder is required")
 	}
 	idx := &Index{
-		Header:   Header{Version: Version, Source: opts.Source, CacheKey: opts.CacheKey},
+		Header: Header{Version: Version, Source: opts.Source, CacheKey: opts.CacheKey,
+			Color: opts.Color, Tone: opts.Tone, PoolMode: opts.PoolMode, Reversed: opts.Reversed,
+			CreatedAtUnix: started.Unix()},
 		Channels: make(map[string][]float32, len(encoders)),
 	}
 	models := make([]buildEncoder, 0, len(encoders))
@@ -96,18 +112,14 @@ func Build(entries []speechpool.Entry, world World, encoders []encoder.Encoder, 
 	}
 	idx.SampleRate = rate
 
-	results, err := processFiles(len(entries), opts.Progress, func(i int) (buildPart, error) {
-		entry := entries[i]
-		part, err := buildRecording(entry, world, models, opts.Cache, rate)
-		if err != nil {
-			err = fmt.Errorf("%s: %w", entry.Path, err)
-		}
-		return part, err
-	})
+	results, err := buildPipeline(ctx, entries, world, models, opts, rate)
 	if err != nil {
 		return nil, err
 	}
 	for i, part := range results {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if !part.Usable {
 			continue
 		}
@@ -148,15 +160,252 @@ func Build(entries []speechpool.Entry, world World, encoders []encoder.Encoder, 
 	idx.Spectrum = worldcodec.RoundToHalf(idx.Spectrum)
 	idx.Aperiodicity = worldcodec.RoundToHalf(idx.Aperiodicity)
 	idx.F0 = worldcodec.RoundToHalf(idx.F0)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	idx.computeStatistics()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	idx.BuildDurationMS = time.Since(started).Milliseconds()
 	return idx, nil
 }
 
-func buildRecording(entry speechpool.Entry, world World, models []buildEncoder, cache *PartCache, rate int) (buildPart, error) {
+type analyzedRecording struct {
+	i     int
+	part  WorldPart
+	audio *recordingAudio
+}
+
+func buildPipeline(ctx context.Context, entries []speechpool.Entry, world World, models []buildEncoder, opts BuildOptions, rate int) ([]buildPart, error) {
+	total := len(entries)
+	results := make([]buildPart, total)
+	errs := make([]error, total)
+	workers := min(runtime.GOMAXPROCS(0), total)
+	queue := make(chan analyzedRecording, min(8, max(2, workers)))
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var next atomic.Int64
+	var progressMu sync.Mutex
+	analyzeDone, encodeDone := 0, 0
+	var producers sync.WaitGroup
+	for range workers {
+		producers.Go(func() {
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= total || workCtx.Err() != nil {
+					return
+				}
+				entry := entries[i]
+				audio, readErr := readRecording(entry.Path, entry.Reversed)
+				var part WorldPart
+				if readErr == nil {
+					durMS := float64(len(audio.samples)) * 1000 / float64(audio.rate)
+					start, end := RecordingSpan(entry.Regions, durMS)
+					if entry.Reversed {
+						start, end = max(0, durMS-end), min(durMS, durMS-start)
+					}
+					var err error
+					part, err = loadOrAnalyzeWorld(world, audio, opts.Cache, rate, start, end)
+					if err != nil {
+						errs[i] = fmt.Errorf("%s: %w", entry.Path, err)
+						cancel()
+						return
+					}
+					if part.Usable && channelsNeedExtraction(audio, models, opts.Cache) {
+						audio.wav16k = audio.resample(encoder.SampleRate)
+					}
+				}
+				progressMu.Lock()
+				analyzeDone++
+				if opts.StageProgress != nil {
+					opts.StageProgress("analyze", analyzeDone, total)
+				}
+				progressMu.Unlock()
+				select {
+				case queue <- analyzedRecording{i, part, audio}:
+				case <-workCtx.Done():
+					return
+				}
+			}
+		})
+	}
+	go func() { producers.Wait(); close(queue) }()
+	for item := range queue {
+		if workCtx.Err() != nil {
+			continue
+		}
+		if item.part.Usable {
+			results[item.i], errs[item.i] = encodeRecordingWithAudio(entries[item.i], item.part, item.audio, models, opts.Cache)
+			if errs[item.i] != nil {
+				errs[item.i] = fmt.Errorf("%s: %w", entries[item.i].Path, errs[item.i])
+				var need *encoder.NeedInference
+				if !errors.As(errs[item.i], &need) {
+					cancel()
+				}
+			}
+		}
+		item.audio = nil
+		progressMu.Lock()
+		encodeDone++
+		if opts.StageProgress != nil {
+			opts.StageProgress("encode", encodeDone, total)
+		}
+		if opts.Progress != nil {
+			opts.Progress(encodeDone, total)
+		}
+		progressMu.Unlock()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var jobs inferenceBatch
+	for _, err := range errs {
+		if err != nil && !jobs.capture(err) {
+			return nil, err
+		}
+	}
+	if jobs.pending {
+		return nil, &jobs.need
+	}
+	return results, nil
+}
+
+func channelsNeedExtraction(audio *recordingAudio, models []buildEncoder, cache *PartCache) bool {
+	if cache == nil {
+		return true
+	}
+	for _, model := range models {
+		key := channelKey(audio.data, model.meta.ID, audio.reversed)
+		if _, ok := cache.loadChannel(key, model.meta.Dims); !ok {
+			return true
+		}
+	}
+	return false
+}
+
+// EstimateC35 analyzes forward recordings and warms their WORLD cache entries.
+func EstimateC35(ctx context.Context, entries []speechpool.Entry, world World, cache *PartCache, targetRate int, progress func(done, total int)) (c35 float64, rate int, err error) {
+	if err = ctx.Err(); err != nil {
+		return 0, 0, err
+	}
+	if world == nil {
+		return 0, 0, errors.New("index: nil WORLD analyzer")
+	}
+	forward := make([]speechpool.Entry, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.Reversed {
+			forward = append(forward, entry)
+		}
+	}
+	if len(forward) == 0 {
+		forward = entries
+	}
+	rate = targetRate
+	if rate <= 0 {
+		rate = chooseIndexRate(forward)
+	}
+	if rate <= 0 || rate > maxRate {
+		return 0, rate, fmt.Errorf("index: no usable target sample rate (%d)", rate)
+	}
+	selected := make([]int, len(forward))
+	for i := range selected {
+		selected[i] = i
+	}
+	if len(forward) > 32 {
+		selected = make([]int, 32)
+		for i := range selected {
+			selected[i] = i * (len(forward) - 1) / 31
+		}
+	}
+	analyze := func(indices []int, offset int) ([]WorldPart, error) {
+		return processFilesContext(ctx, len(indices), func(done, _ int) {
+			if progress != nil {
+				progress(offset+done, len(forward))
+			}
+		}, func(i int) (WorldPart, error) {
+			part, analyzeErr := analyzeRecording(forward[indices[i]], world, cache, rate)
+			if analyzeErr != nil {
+				analyzeErr = fmt.Errorf("%s: %w", forward[indices[i]].Path, analyzeErr)
+			}
+			return part, analyzeErr
+		})
+	}
+	parts, err := analyze(selected, 0)
+	if err != nil {
+		return 0, rate, err
+	}
+	sampleC35, err := c35FromParts(ctx, parts)
+	if err != nil && (len(forward) <= 32 || ctx.Err() != nil) {
+		return 0, rate, err
+	}
+	if err == nil && (len(forward) <= 32 || sampleC35 < 1.10 || sampleC35 > 1.40) {
+		return sampleC35, rate, nil
+	}
+	all := make([]WorldPart, len(forward))
+	chosen := make([]bool, len(forward))
+	for i, fileIndex := range selected {
+		all[fileIndex], chosen[fileIndex] = parts[i], true
+	}
+	remaining := make([]int, 0, len(forward)-32)
+	for i := range forward {
+		if !chosen[i] {
+			remaining = append(remaining, i)
+		}
+	}
+	rest, err := analyze(remaining, 32)
+	if err != nil {
+		return 0, rate, err
+	}
+	for i, fileIndex := range remaining {
+		all[fileIndex] = rest[i]
+	}
+	c35, err = c35FromParts(ctx, all)
+	return c35, rate, err
+}
+
+func c35FromParts(ctx context.Context, parts []WorldPart) (float64, error) {
+	var spectrum, f0 []float32
+	for _, part := range parts {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if part.Usable {
+			spectrum = append(spectrum, part.Spectrum...)
+			f0 = append(f0, part.F0...)
+		}
+	}
+	if len(spectrum) == 0 {
+		return 0, errors.New("index: no usable frames in the recordings")
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c35ForWorldData(spectrum, f0, nil), nil
+}
+
+func analyzeRecording(entry speechpool.Entry, world World, cache *PartCache, rate int) (WorldPart, error) {
 	audio, err := readRecording(entry.Path, entry.Reversed)
 	if err != nil {
-		return buildPart{}, nil
+		return WorldPart{}, nil
 	}
+	durMS := float64(len(audio.samples)) * 1000 / float64(audio.rate)
+	start, end := RecordingSpan(entry.Regions, durMS)
+	if entry.Reversed {
+		start, end = max(0, durMS-end), min(durMS, durMS-start)
+	}
+	return loadOrAnalyzeWorld(world, audio, cache, rate, start, end)
+}
+
+func encodeRecording(entry speechpool.Entry, part WorldPart, models []buildEncoder, cache *PartCache) (buildPart, error) {
+	audio, err := readRecording(entry.Path, entry.Reversed)
+	if err != nil {
+		return buildPart{}, err
+	}
+	return encodeRecordingWithAudio(entry, part, audio, models, cache)
+}
+
+func encodeRecordingWithAudio(entry speechpool.Entry, part WorldPart, audio *recordingAudio, models []buildEncoder, cache *PartCache) (buildPart, error) {
 	channels := make([]ChannelPart, len(models))
 	var jobs inferenceBatch
 	limit := maxFrames
@@ -181,15 +430,6 @@ func buildRecording(entry speechpool.Entry, world World, models []buildEncoder, 
 	}
 	if limit == 0 {
 		return buildPart{}, nil
-	}
-	durMS := float64(len(audio.samples)) * 1000 / float64(audio.rate)
-	start, end := RecordingSpan(entry.Regions, durMS)
-	if entry.Reversed {
-		start, end = max(0, durMS-end), min(durMS, durMS-start)
-	}
-	part, err := loadOrAnalyzeWorld(world, audio, cache, rate, start, end)
-	if err != nil || !part.Usable {
-		return buildPart{}, err
 	}
 	// WORLD cache positions are monotonic, so incompatible positions form a suffix.
 	keep := 0
@@ -463,6 +703,13 @@ func (batch *inferenceBatch) capture(err error) bool {
 }
 
 func processFiles[T any](total int, progress func(done, total int), work func(int) (T, error)) ([]T, error) {
+	return processFilesContext(context.Background(), total, progress, work)
+}
+
+func processFilesContext[T any](ctx context.Context, total int, progress func(done, total int), work func(int) (T, error)) ([]T, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	results, errs := make([]T, total), make([]error, total)
 	var mu sync.Mutex
 	done := 0
@@ -471,6 +718,9 @@ func processFiles[T any](total int, progress func(done, total int), work func(in
 	for worker := range workers {
 		wg.Go(func() {
 			for i := worker; i < total; i += workers {
+				if ctx.Err() != nil {
+					return
+				}
 				results[i], errs[i] = work(i)
 				if progress != nil {
 					mu.Lock()
@@ -482,6 +732,9 @@ func processFiles[T any](total int, progress func(done, total int), work func(in
 		})
 	}
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var jobs inferenceBatch
 	for _, err := range errs {
 		if err != nil && !jobs.capture(err) {

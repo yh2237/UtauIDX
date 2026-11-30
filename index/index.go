@@ -46,17 +46,23 @@ type ChannelMeta struct {
 }
 
 type Header struct {
-	Version    int           `json:"version"`
-	SampleRate int           `json:"sample_rate"`
-	FFTSize    int           `json:"fft_size"`
-	APBands    int           `json:"ap_bands"`
-	Frames     int           `json:"frames"`
-	F0Median   float64       `json:"f0_median"`
-	C35        float64       `json:"c35"`
-	Source     string        `json:"source,omitempty"`
-	CacheKey   string        `json:"cache_key,omitempty"`
-	Files      []FileEntry   `json:"files"`
-	Channels   []ChannelMeta `json:"channels"`
+	Version         int           `json:"version"`
+	SampleRate      int           `json:"sample_rate"`
+	FFTSize         int           `json:"fft_size"`
+	APBands         int           `json:"ap_bands"`
+	Frames          int           `json:"frames"`
+	F0Median        float64       `json:"f0_median"`
+	C35             float64       `json:"c35"`
+	Source          string        `json:"source,omitempty"`
+	CacheKey        string        `json:"cache_key,omitempty"`
+	Color           string        `json:"color,omitempty"`
+	Tone            string        `json:"tone,omitempty"`
+	PoolMode        string        `json:"pool_mode,omitempty"`
+	Reversed        bool          `json:"reversed,omitempty"`
+	CreatedAtUnix   int64         `json:"created_at_unix,omitempty"`
+	BuildDurationMS int64         `json:"build_duration_ms,omitempty"`
+	Files           []FileEntry   `json:"files"`
+	Channels        []ChannelMeta `json:"channels"`
 }
 
 type Index struct {
@@ -305,6 +311,10 @@ func (idx *Index) computeStatistics() {
 	}
 	idx.F0Median = worldcodec.Percentile(positive, 50)
 	idx.computeDerived()
-	idx.C35 = computeC35Masked(idx.Spectrum, idx.Voiced, revMask)
+	idx.C35 = c35ForWorldData(idx.Spectrum, idx.F0, revMask)
 	idx.GlitchPenalty = ComputeGlitchPenalties(idx.F0, idx.Aperiodicity, idx.APBands, idx.Voiced, idx.FileID, idx.F0Median)
+}
+
+func c35ForWorldData(spectrum, f0 []float32, skip []bool) float64 {
+	return computeC35Masked(worldcodec.RoundToHalf(spectrum), worldcodec.FrameVoicing(worldcodec.RoundToHalf(f0)), skip)
 }

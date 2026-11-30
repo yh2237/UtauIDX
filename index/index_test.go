@@ -2,6 +2,7 @@ package index
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/yh2237/UtauIDX/encoder"
 	"github.com/yh2237/UtauIDX/internal/worldcodec"
@@ -112,7 +114,7 @@ func TestBuildSaveReadHeaderLoad(t *testing.T) {
 	var progress []int
 	idx, err := Build([]speechpool.Entry{{Path: filepath.Join(dir, "missing.wav")}, entry},
 		&testWorld{}, []encoder.Encoder{a, b}, BuildOptions{
-			Source: "bank", CacheKey: "test-key",
+			Source: "bank", CacheKey: "test-key", Color: "bright", Tone: "C4", PoolMode: "raw", Reversed: true,
 			Progress: func(done, total int) {
 				if total != 2 {
 					t.Errorf("progress total = %d, want 2", total)
@@ -125,6 +127,10 @@ func TestBuildSaveReadHeaderLoad(t *testing.T) {
 	}
 	if err := idx.Validate(); err != nil {
 		t.Fatal(err)
+	}
+	if idx.Color != "bright" || idx.Tone != "C4" || idx.PoolMode != "raw" || !idx.Reversed ||
+		idx.CreatedAtUnix < time.Now().Add(-time.Minute).Unix() || idx.BuildDurationMS < 0 {
+		t.Fatalf("build metadata = %+v", idx.Header)
 	}
 	if idx.SampleRate != 16000 || idx.Frames != 5 || a.calls.Load() != 1 || b.calls.Load() != 1 ||
 		!slices.Equal(progress, []int{1, 2}) || !slices.Equal(idx.Position, []int32{1, 2, 4, 5, 6}) {
@@ -199,6 +205,64 @@ func TestBuildSaveReadHeaderLoad(t *testing.T) {
 				t.Fatalf("%s value %d = %g, want %g", meta.ID, i, got[i], want[i])
 			}
 		}
+	}
+}
+
+func TestEstimateC35MatchesBuildAndWarmsCache(t *testing.T) {
+	dir := t.TempDir()
+	entries := []speechpool.Entry{
+		{Path: testWAV(t, dir, "a.wav", 16000, 160, 1)},
+		{Path: testWAV(t, dir, "b.wav", 16000, 160, 2)},
+	}
+	cache := OpenPartCache(filepath.Join(dir, "parts"))
+	world := &testWorld{}
+	var progress []int
+	c35, rate, err := EstimateC35(context.Background(), entries, world, cache, 0, func(done, total int) {
+		if total != len(entries) {
+			t.Errorf("estimate total = %d", total)
+		}
+		progress = append(progress, done)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rate != 16000 || !slices.Equal(progress, []int{1, 2}) || world.calls.Load() != 2 {
+		t.Fatalf("estimate rate = %d, progress = %v, WORLD calls = %d", rate, progress, world.calls.Load())
+	}
+	idx, err := Build(entries, world, []encoder.Encoder{&testEncoder{id: "a", dims: 4, frames: 8}}, BuildOptions{Cache: cache})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idx.C35 != c35 || world.calls.Load() != 2 {
+		t.Fatalf("C35 estimate = %g, build = %g, WORLD calls = %d", c35, idx.C35, world.calls.Load())
+	}
+}
+
+func TestBuildContextCancellationAndStageProgress(t *testing.T) {
+	dir := t.TempDir()
+	entries := []speechpool.Entry{{Path: testWAV(t, dir, "a.wav", 16000, 160, 1)}}
+	ctx, cancel := context.WithCancel(context.Background())
+	_, err := BuildContext(ctx, entries, &testWorld{}, []encoder.Encoder{&testEncoder{id: "a", dims: 4, frames: 8}}, BuildOptions{
+		StageProgress: func(stage string, done, total int) {
+			if stage == "analyze" {
+				cancel()
+			}
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("BuildContext error = %v, want context.Canceled", err)
+	}
+	var stages []string
+	_, err = BuildContext(context.Background(), entries, &testWorld{}, []encoder.Encoder{&testEncoder{id: "a", dims: 4, frames: 8}}, BuildOptions{
+		StageProgress: func(stage string, done, total int) {
+			if done != 1 || total != 1 {
+				t.Errorf("%s progress = %d/%d", stage, done, total)
+			}
+			stages = append(stages, stage)
+		},
+	})
+	if err != nil || !slices.Equal(stages, []string{"analyze", "encode"}) {
+		t.Fatalf("stages = %v, error = %v", stages, err)
 	}
 }
 

@@ -60,7 +60,10 @@ func TestPartCacheReusesWorldAndExistingChannels(t *testing.T) {
 		t.Fatal(err)
 	}
 	repacked, _ := first.PackedChannel(a.ID())
-	if repacked == packed || b.calls.Load() != 0 || !reflect.DeepEqual(first.Header, both.Header) ||
+	firstHeader, bothHeader := first.Header, both.Header
+	firstHeader.CreatedAtUnix, bothHeader.CreatedAtUnix = 0, 0
+	firstHeader.BuildDurationMS, bothHeader.BuildDurationMS = 0, 0
+	if repacked == packed || b.calls.Load() != 0 || !reflect.DeepEqual(firstHeader, bothHeader) ||
 		!reflect.DeepEqual(first.Channels, both.Channels) {
 		t.Fatal("AddChannel did not reuse the cached raw features or invalidate packed matrices")
 	}
@@ -139,7 +142,7 @@ func TestBuildBatchesExternalInference(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if !slices.Equal(order, []string{"a", "b", "a", "b"}) || world.calls.Load() != 0 {
+	if !slices.Equal(order, []string{"a", "b", "a", "b"}) || world.calls.Load() == 0 {
 		t.Fatalf("job order = %v, WORLD calls = %d", order, world.calls.Load())
 	}
 	idx, err := Build(entries, world, encs, opts)
