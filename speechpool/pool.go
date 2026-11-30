@@ -150,12 +150,15 @@ func ScanRawVoicebank(bankDir string) ([]Entry, BankProfile, error) {
 		entry      Entry
 		start, end float64
 	}
-	cache := make(map[string]*wavCacheEntry)
+	wavPaths := make([]string, len(raw))
+	for i, unit := range raw {
+		wavPaths[i] = unit.Filename
+	}
+	cache := preloadBankWAV(wavPaths)
 	recordings := make(map[string]*recording)
 	rateCounts := make(map[int]int)
 	for _, unit := range raw {
 		path := unit.Filename
-		cacheBankWAV(cache, path)
 		info := cache[path]
 		if info == nil {
 			continue

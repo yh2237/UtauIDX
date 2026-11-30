@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/yh2237/audiodsp/wav"
@@ -321,10 +323,11 @@ func loadBankUnitsForPaths(bankDir string, sourcePaths []string) ([]babbleUnit, 
 		return nil, 0, 0, err
 	}
 	candidates := selectBabbleCandidatesForPaths(bankDir, rawEntries, sourcePaths)
-	cache := make(map[string]*wavCacheEntry)
+	paths := make([]string, 0, len(candidates))
 	for _, item := range candidates {
-		cacheBankWAV(cache, item.entry.Filename)
+		paths = append(paths, item.entry.Filename)
 	}
+	cache := preloadBankWAV(paths)
 	sampleRate := babbleSampleRate(candidates, cache)
 	if sampleRate == 0 {
 		return nil, len(rawEntries), 0, fmt.Errorf("no readable speech WAV files referenced by %s", bankDir)
@@ -414,17 +417,47 @@ func selectBabbleCandidates(bankDir string, rawEntries []oto.Entry) []babbleCand
 	return filtered
 }
 
-func cacheBankWAV(cache map[string]*wavCacheEntry, path string) {
-	if _, ok := cache[path]; ok {
-		return
+// Decode distinct files concurrently; assemble the map afterward so selection
+// and all later processing still follow the original oto order.
+func preloadBankWAV(paths []string) map[string]*wavCacheEntry {
+	unique := make([]string, 0, len(paths))
+	seen := make(map[string]bool, len(paths))
+	for _, path := range paths {
+		if !seen[path] {
+			seen[path] = true
+			unique = append(unique, path)
+		}
 	}
+	entries := make([]*wavCacheEntry, len(unique))
+	workers := min(8, runtime.GOMAXPROCS(0), len(unique))
+	var next atomic.Int64
+	var group sync.WaitGroup
+	for range workers {
+		group.Go(func() {
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= len(unique) {
+					return
+				}
+				entries[i] = readBankWAV(unique[i])
+			}
+		})
+	}
+	group.Wait()
+	cache := make(map[string]*wavCacheEntry, len(unique))
+	for i, path := range unique {
+		cache[path] = entries[i]
+	}
+	return cache
+}
+
+func readBankWAV(path string) *wavCacheEntry {
 	pcm, err := wav.ReadFile(path)
 	if err != nil || len(pcm.Data) == 0 {
-		cache[path] = nil
-		return
+		return nil
 	}
 	samples := monoSamples(pcm)
-	cache[path] = &wavCacheEntry{
+	return &wavCacheEntry{
 		SampleRate: pcm.SampleRate,
 		Samples:    samples,
 		DurMS:      float64(len(samples)) * 1000 / float64(pcm.SampleRate),
