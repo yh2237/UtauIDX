@@ -52,8 +52,9 @@ func LoadWav2Vec2(weightsPath string, opts Wav2Vec2Options) (*Wav2Vec2Encoder, e
 	return &Wav2Vec2Encoder{model, config, id, opts.Layer, preprocessor.DoNormalize}, nil
 }
 
-func (m *Wav2Vec2Encoder) ID() string { return m.id }
-func (m *Wav2Vec2Encoder) Dims() int  { return m.config.HiddenSize }
+func (m *Wav2Vec2Encoder) ID() string        { return m.id }
+func (m *Wav2Vec2Encoder) ParallelCPU() bool { return true }
+func (m *Wav2Vec2Encoder) Dims() int         { return m.config.HiddenSize }
 func (m *Wav2Vec2Encoder) FrameMS() float64 {
 	ms := 1000.0 / SampleRate
 	for _, stride := range m.config.ConvStride {

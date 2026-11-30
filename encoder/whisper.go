@@ -102,6 +102,7 @@ func LoadWhisperEncoder(weightsPath string, opts WhisperOptions) (*WhisperEncode
 }
 
 func (m *WhisperEncoder) ID() string         { return m.id }
+func (m *WhisperEncoder) ParallelCPU() bool  { return true }
 func (m *WhisperEncoder) Dims() int          { return m.config.Width }
 func (m *WhisperEncoder) FrameMS() float64   { return DefaultFrameMS }
 func (m *WhisperEncoder) Close() error       { return m.model.Close() }

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"sync"
 	"testing"
 
 	"github.com/yh2237/gograd/tensor"
@@ -229,6 +230,21 @@ func testDeviceParity(t *testing.T, model deviceEncoder, wave []float32, frames 
 		t.Fatalf("CPU extraction: %d frames, %d values, device %q, %v", n, len(cpu), model.LastDevice(), err)
 	}
 	assertFeatureParity(t, cpu, cpu, model.Dims(), 1, 0)
+	var concurrent [2][]float32
+	var concurrentFrames [2]int
+	var concurrentErr [2]error
+	var wg sync.WaitGroup
+	for i := range concurrent {
+		wg.Go(func() {
+			concurrent[i], concurrentFrames[i], concurrentErr[i] = model.ExtractCPU(wave)
+		})
+	}
+	wg.Wait()
+	for i := range concurrent {
+		if concurrentErr[i] != nil || concurrentFrames[i] != n || !slices.Equal(concurrent[i], cpu) {
+			t.Fatalf("concurrent CPU extraction %d differs: frames=%d err=%v", i, concurrentFrames[i], concurrentErr[i])
+		}
+	}
 	var energy float64
 	for _, v := range cpu {
 		energy += float64(v) * float64(v)

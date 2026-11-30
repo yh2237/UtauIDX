@@ -46,7 +46,11 @@ func gpuEnabled(device tensor.Device) bool {
 }
 
 type modelWeights struct {
-	mu         sync.Mutex
+	mu         sync.RWMutex
+	cpuMu      sync.Mutex
+	cpuGate    chan struct{}
+	cpuIdle    []*gpuState
+	cpuAll     []*gpuState
 	file       *autograd.SafeTensorFile
 	prefix     string
 	states     map[tensor.Device]*gpuState
@@ -72,7 +76,7 @@ func openWeights(path, probe string, prefixes ...string) (*modelWeights, error) 
 	}
 	for _, prefix := range prefixes {
 		if _, err := file.Shape(prefix + probe); err == nil {
-			return &modelWeights{file: file, prefix: prefix, states: make(map[tensor.Device]*gpuState)}, nil
+			return &modelWeights{file: file, prefix: prefix, states: make(map[tensor.Device]*gpuState), cpuGate: make(chan struct{}, 2)}, nil
 		}
 	}
 	file.Close()
@@ -91,7 +95,11 @@ func (m *modelWeights) Close() error {
 	for _, state := range m.states {
 		state.close()
 	}
+	for _, state := range m.cpuAll {
+		state.close()
+	}
 	m.states = nil
+	m.cpuAll, m.cpuIdle = nil, nil
 	return m.file.Close()
 }
 
@@ -108,9 +116,28 @@ func extractAccelerated(run extraction, wav []float32) ([]float32, int, error) {
 	return run(tensor.CPU, wav)
 }
 
+func AcceleratorAvailable() bool {
+	for _, device := range acceleratedDevices {
+		if !gpuEnabled(device) {
+			continue
+		}
+		leave, err := enterGPUDevice(device)
+		if err == nil {
+			leave()
+			return true
+		}
+	}
+	return false
+}
+
 func (m *modelWeights) run(device tensor.Device, frames int, forward func(*inference) ([]float32, error)) (values []float32, count int, err error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	if device == tensor.CPU {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+	} else {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+	}
 	if m.closed {
 		return nil, 0, fmt.Errorf("encoder: model is closed")
 	}
@@ -146,10 +173,30 @@ func (m *modelWeights) run(device tensor.Device, frames int, forward func(*infer
 		}
 	}()
 	if frames > 0 {
-		state := m.states[device]
-		if state == nil {
-			state = &gpuState{device, make(map[string]*autograd.Tensor)}
-			m.states[device] = state
+		var state *gpuState
+		if device == tensor.CPU {
+			m.cpuGate <- struct{}{}
+			m.cpuMu.Lock()
+			if n := len(m.cpuIdle); n > 0 {
+				state = m.cpuIdle[n-1]
+				m.cpuIdle = m.cpuIdle[:n-1]
+			} else {
+				state = &gpuState{device, make(map[string]*autograd.Tensor)}
+				m.cpuAll = append(m.cpuAll, state)
+			}
+			m.cpuMu.Unlock()
+			defer func() {
+				m.cpuMu.Lock()
+				m.cpuIdle = append(m.cpuIdle, state)
+				m.cpuMu.Unlock()
+				<-m.cpuGate
+			}()
+		} else {
+			state = m.states[device]
+			if state == nil {
+				state = &gpuState{device, make(map[string]*autograd.Tensor)}
+				m.states[device] = state
+			}
 		}
 		f := &inference{model: m, state: state}
 		defer f.release()
