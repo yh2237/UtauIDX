@@ -16,7 +16,6 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/yh2237/UtauWLD/worldrender"
 	"github.com/yh2237/audiodsp/wav"
 	"github.com/yh2237/utauio/character"
 	"github.com/yh2237/utauio/oto"
@@ -27,7 +26,8 @@ import (
 // BabbleOptions configures voicebank phrase generation.
 type BabbleOptions struct {
 	BankDir   string
-	WorldPath string
+	World     F0Analyzer
+	Renderer  PhraseRenderer
 	OutDir    string
 	TargetSec float64 // Defaults to 180 seconds.
 	BaseF0Hz  float64 // A nonpositive value estimates pitch from the bank.
@@ -466,13 +466,13 @@ func collectBabbleUnits(filtered []babbleCandidate, wavCache map[string]*wavCach
 		if e.Offset == 0 && e.Fixed == 0 && e.Blank == 0 && e.Preutterance == 0 && e.Overlap == 0 && wc.DurMS > 2600 {
 			continue
 		}
-		endMS := worldrender.SourceEndMS(wc.DurMS, e.Offset, e.Blank)
+		endMS := SourceEndMS(wc.DurMS, e.Offset, e.Blank)
 		segMS := endMS - e.Offset
 		if segMS < 45.0 || segMS > 2500.0 || endMS > wc.DurMS+5.0 {
 			continue
 		}
-		startFrame := max(0, int(e.Offset/worldrender.FramePeriodMS))
-		endFrame := min(len(wc.Samples)*1000/(wc.SampleRate*int(worldrender.FramePeriodMS))+1, int(math.Ceil(endMS/worldrender.FramePeriodMS)))
+		startFrame := max(0, int(e.Offset/FramePeriodMS))
+		endFrame := min(len(wc.Samples)*1000/(wc.SampleRate*int(FramePeriodMS))+1, int(math.Ceil(endMS/FramePeriodMS)))
 		if endFrame-startFrame < 4 {
 			continue
 		}
@@ -869,7 +869,7 @@ func stepStartMS(steps []babbleStep, idx int) float64 {
 	return s
 }
 
-func openUtauEnvelope(durationMS float64, t openUtauTiming) []worldrender.EnvelopePoint {
+func openUtauEnvelope(durationMS float64, t openUtauTiming) []EnvelopePoint {
 	fadeIn := 5.0
 	if t.Overlapped {
 		fadeIn = t.Overlap
@@ -886,7 +886,7 @@ func openUtauEnvelope(durationMS float64, t openUtauTiming) []worldrender.Envelo
 		p4 = p0 + 10
 	}
 	p3 := math.Max(p2, p4-fadeOut)
-	return []worldrender.EnvelopePoint{
+	return []EnvelopePoint{
 		{XMS: p0, Y: 0},
 		{XMS: p1, Y: 1},
 		{XMS: p2, Y: 1},
@@ -896,7 +896,7 @@ func openUtauEnvelope(durationMS float64, t openUtauTiming) []worldrender.Envelo
 }
 
 func buildConversationalF0Curve(baseHz float64, totalMS float64, patternIdx int) []float64 {
-	frames := max(8, int(math.Ceil(totalMS/worldrender.FramePeriodMS))+4)
+	frames := max(8, int(math.Ceil(totalMS/FramePeriodMS))+4)
 	curve := make([]float64, frames)
 	pat := patternIdx % 4
 	for f := 0; f < frames; f++ {
@@ -917,13 +917,7 @@ func buildConversationalF0Curve(baseHz float64, totalMS float64, patternIdx int)
 	return curve
 }
 
-func estimateBankBaseF0(ctx context.Context, units []babbleUnit, targetSR int, worldPath string) (float64, error) {
-	w, err := worldrender.OpenWorld(worldPath)
-	if err != nil {
-		return 0, err
-	}
-	defer w.Close()
-
+func estimateBankBaseF0(ctx context.Context, units []babbleUnit, targetSR int, world F0Analyzer) (float64, error) {
 	step := max(1, len(units)/16)
 	var f0Vals []float64
 	seenFiles := map[string]bool{}
@@ -941,13 +935,13 @@ func estimateBankBaseF0(ctx context.Context, units []babbleUnit, targetSR int, w
 			continue
 		}
 		samples := monoSamples(pcm)
-		endMS := worldrender.SourceEndMS(float64(len(samples))*1000.0/float64(targetSR), u.Entry.Offset, u.Entry.Blank)
+		endMS := SourceEndMS(float64(len(samples))*1000.0/float64(targetSR), u.Entry.Offset, u.Entry.Blank)
 		sIdx := max(0, int(u.Entry.Offset*float64(targetSR)/1000.0))
 		eIdx := min(len(samples), int(endMS*float64(targetSR)/1000.0))
 		if eIdx-sIdx < targetSR/10 {
 			continue
 		}
-		f0, _, _, _, err := w.Analyze(samples[sIdx:eIdx], targetSR, 10.0, 0.85)
+		f0, _, _, _, err := world.Analyze(samples[sIdx:eIdx], targetSR, FramePeriodMS, 0.85)
 		if err != nil {
 			continue
 		}
@@ -971,13 +965,16 @@ func GenerateBabble(ctx context.Context, opts BabbleOptions) (BabbleSummary, err
 	if err := ctx.Err(); err != nil {
 		return BabbleSummary{}, err
 	}
-	if opts.WorldPath == "" {
-		return BabbleSummary{}, errors.New("babble requires a WORLD library path")
+	if opts.Renderer == nil {
+		return BabbleSummary{}, errors.New("babble requires a phrase renderer")
+	}
+	if opts.BaseF0Hz <= 0 && opts.World == nil {
+		return BabbleSummary{}, errors.New("babble requires an F0 analyzer when base F0 is not positive")
 	}
 	if opts.OutDir == "" {
 		return BabbleSummary{}, errors.New("babble requires an output directory")
 	}
-	bankDir, worldPath, outDir := opts.BankDir, opts.WorldPath, opts.OutDir
+	bankDir, outDir := opts.BankDir, opts.OutDir
 	targetSec := opts.TargetSec
 	if targetSec <= 0 {
 		targetSec = 180.0
@@ -996,7 +993,7 @@ func GenerateBabble(ctx context.Context, opts BabbleOptions) (BabbleSummary, err
 
 	baseF0 := opts.BaseF0Hz
 	if baseF0 <= 0 {
-		baseF0, err = estimateBankBaseF0(ctx, units, sampleRate, worldPath)
+		baseF0, err = estimateBankBaseF0(ctx, units, sampleRate, opts.World)
 		if err != nil {
 			return BabbleSummary{}, err
 		}
@@ -1004,7 +1001,6 @@ func GenerateBabble(ctx context.Context, opts BabbleOptions) (BabbleSummary, err
 
 	mode, phrases := detectTopologyAndBuildPhrases(units, targetSec, opts.Seed)
 	singleCV := mode == topologyCV
-	renderer := worldrender.NewRenderer()
 	releaseMS := 80.0
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return BabbleSummary{}, err
@@ -1029,7 +1025,7 @@ func GenerateBabble(ctx context.Context, opts BabbleOptions) (BabbleSummary, err
 		totalDurMS := stepStartMS(steps, len(steps))
 		f0Curve := buildConversationalF0Curve(baseF0, totalDurMS+releaseMS+leadingMS, pIdx)
 
-		var worldUnits []worldrender.Unit
+		var worldUnits []BabbleUnit
 		cursor := 0.0
 		unitNum := 0
 		for i, st := range steps {
@@ -1070,7 +1066,7 @@ func GenerateBabble(ctx context.Context, opts BabbleOptions) (BabbleSummary, err
 
 			cacheKey := fmt.Sprintf("%s|%.4f|%.4f|%.4f|fs=%d",
 				u.Entry.Filename, u.Entry.Offset, u.Entry.Fixed, u.Entry.Blank, sampleRate)
-			worldUnits = append(worldUnits, worldrender.Unit{
+			worldUnits = append(worldUnits, BabbleUnit{
 				CacheKey:          cacheKey,
 				Source:            u.Entry.Filename,
 				PositionMS:        posMS,
@@ -1091,28 +1087,28 @@ func GenerateBabble(ctx context.Context, opts BabbleOptions) (BabbleSummary, err
 		if len(worldUnits) == 0 {
 			continue
 		}
-		phrase := worldrender.Phrase{
+		phrase := BabblePhrase{
 			SampleRate: sampleRate,
 			F0Curve:    f0Curve,
 			Units:      worldUnits,
 		}
-		pcm, _, err := renderer.Render(ctx, phrase, worldPath)
+		samples, err := opts.Renderer.RenderPhrase(ctx, phrase)
 		if err != nil {
 			return summary, fmt.Errorf("render babble phrase %d (%s): %w", pIdx, mode, err)
 		}
 		if err := ctx.Err(); err != nil {
 			return summary, err
 		}
-		if len(pcm.Data) == 0 {
+		if len(samples) == 0 {
 			return summary, errors.New("empty rendered PCM")
 		}
 		outPath := filepath.Join(outDir, fmt.Sprintf("babble_%03d.wav", summary.Phrases))
-		if err := wav.WriteFile(outPath, normalizedPCM16(monoSamples(pcm), pcm.SampleRate, 0.10)); err != nil {
+		if err := wav.WriteFile(outPath, normalizedPCM16(samples, sampleRate, 0.10)); err != nil {
 			return summary, err
 		}
 		summary.Files = append(summary.Files, outPath)
 		summary.Phrases++
-		renderedSec += float64(len(pcm.Data)/pcm.Channels) / float64(pcm.SampleRate)
+		renderedSec += float64(len(samples)) / float64(sampleRate)
 		summary.TotalSec = math.Round(renderedSec*100) / 100
 		if opts.Progress != nil {
 			opts.Progress(summary.Phrases, len(phrases))

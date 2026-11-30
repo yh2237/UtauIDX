@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/yh2237/UtauWLD/worldrender"
 	"github.com/yh2237/audiodsp/wav"
 )
 
@@ -162,7 +161,7 @@ func ScanRawVoicebank(bankDir string) ([]Entry, BankProfile, error) {
 			continue
 		}
 		start := max(0, unit.Offset)
-		end := min(info.DurMS, worldrender.SourceEndMS(info.DurMS, unit.Offset, unit.Blank))
+		end := min(info.DurMS, SourceEndMS(info.DurMS, unit.Offset, unit.Blank))
 		if end <= start {
 			continue
 		}

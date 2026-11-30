@@ -2,7 +2,6 @@ package speechpool
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"math"
 	"os"
@@ -150,22 +149,31 @@ func TestBabbleEntriesAndCanceledContext(t *testing.T) {
 	}
 }
 
-func TestBabbleNativeReference(t *testing.T) {
-	world := os.Getenv("SPEECHPOOL_TEST_WORLD")
-	bank := os.Getenv("SPEECHPOOL_TEST_REFERENCE_BANK")
-	reference := os.Getenv("SPEECHPOOL_TEST_REFERENCE_WAV")
-	if world == "" || bank == "" || reference == "" {
-		t.Skip("set SPEECHPOOL_TEST_WORLD and SPEECHPOOL_TEST_REFERENCE_BANK/WAV/F0 to compare with a Step 23 phrase")
+func TestGenerateBabbleWithInjectedRenderer(t *testing.T) {
+	bank := t.TempDir()
+	const sr = 16000
+	var lines []string
+	for i := 0; i < 8; i++ {
+		name := "unit" + strconv.Itoa(i) + ".wav"
+		pcm := &wav.PCM{SampleRate: sr, Channels: 1, Data: make([]int16, sr/2)}
+		for j := range pcm.Data {
+			pcm.Data[j] = int16(8000 * math.Sin(2*math.Pi*220*float64(j)/sr))
+		}
+		if err := wav.WriteFile(filepath.Join(bank, name), pcm); err != nil {
+			t.Fatal(err)
+		}
+		lines = append(lines, name+"=a"+strconv.Itoa(i)+",10,50,100,20,10")
 	}
-	f0, err := strconv.ParseFloat(os.Getenv("SPEECHPOOL_TEST_REFERENCE_F0"), 64)
-	if err != nil {
+	if err := os.WriteFile(filepath.Join(bank, "oto.ini"), []byte(strings.Join(lines, "\n")), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var progress, totalPhrases int
+	renderer := &testPhraseRenderer{}
+	world := &testF0Analyzer{}
 	summary, err := GenerateBabble(ctx, BabbleOptions{
-		BankDir: bank, WorldPath: world, OutDir: t.TempDir(), TargetSec: 8, BaseF0Hz: f0,
+		BankDir: bank, World: world, Renderer: renderer, OutDir: t.TempDir(), TargetSec: 8,
 		Progress: func(done, total int) {
 			progress, totalPhrases = done, total
 			cancel()
@@ -174,19 +182,55 @@ func TestBabbleNativeReference(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || progress != 1 || totalPhrases <= 1 || summary.Phrases != 1 || len(summary.Files) != 1 {
 		t.Fatalf("GenerateBabble = %+v, %v, progress %d/%d", summary, err, progress, totalPhrases)
 	}
-	actual, err := os.ReadFile(summary.Files[0])
-	if err != nil {
-		t.Fatal(err)
+	if world.calls == 0 || renderer.calls != 1 || summary.BaseF0Hz != 220 || len(renderer.phrase.Units) == 0 || renderer.phrase.SampleRate != sr {
+		t.Fatalf("analyzer calls=%d renderer calls=%d summary=%+v phrase=%+v", world.calls, renderer.calls, summary, renderer.phrase)
 	}
-	expected, err := os.ReadFile(reference)
-	if err != nil {
-		t.Fatal(err)
+	pcm, err := wav.ReadFile(summary.Files[0])
+	if err != nil || pcm.SampleRate != sr || len(pcm.Data) != sr/10 {
+		t.Fatalf("rendered WAV = %+v, %v", pcm, err)
 	}
-	got, want := sha256.Sum256(actual), sha256.Sum256(expected)
-	if got != want {
-		t.Fatalf("generated WAV SHA-256 = %x, reference = %x", got, want)
+}
+
+type testF0Analyzer struct{ calls int }
+
+func (a *testF0Analyzer) Analyze(samples []float64, rate int, frameMS, threshold float64) ([]float64, []float64, []float64, int, error) {
+	if len(samples) == 0 || rate != 16000 || frameMS != FramePeriodMS || threshold != 0.85 {
+		return nil, nil, nil, 0, errors.New("unexpected analysis input")
 	}
-	t.Logf("Step 23 WAV SHA-256 matched: %x", got)
+	a.calls++
+	return []float64{220}, nil, nil, 0, nil
+}
+
+type testPhraseRenderer struct {
+	calls  int
+	phrase BabblePhrase
+}
+
+func (r *testPhraseRenderer) RenderPhrase(ctx context.Context, phrase BabblePhrase) ([]float64, error) {
+	r.calls++
+	r.phrase = phrase
+	return make([]float64, phrase.SampleRate/10), nil
+}
+
+func TestSourceEndMS(t *testing.T) {
+	for _, tc := range []struct{ duration, offset, blank, want float64 }{
+		{1000, 100, 200, 800},
+		{1000, 100, -200, 300},
+		{1000, 100, 0, 1000},
+	} {
+		if got := SourceEndMS(tc.duration, tc.offset, tc.blank); got != tc.want {
+			t.Errorf("SourceEndMS(%v, %v, %v) = %v, want %v", tc.duration, tc.offset, tc.blank, got, tc.want)
+		}
+	}
+}
+
+func TestGenerateBabbleRequiresDependencies(t *testing.T) {
+	if _, err := GenerateBabble(context.Background(), BabbleOptions{}); err == nil || !strings.Contains(err.Error(), "renderer") {
+		t.Fatalf("missing renderer: %v", err)
+	}
+	if _, err := GenerateBabble(context.Background(), BabbleOptions{Renderer: &testPhraseRenderer{}}); err == nil || !strings.Contains(err.Error(), "analyzer") {
+		t.Fatalf("missing analyzer: %v", err)
+	}
 }
 
 func TestSelectBabbleCandidatesSourcePaths(t *testing.T) {
