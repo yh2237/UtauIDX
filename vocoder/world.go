@@ -108,7 +108,8 @@ func (v *WorldVocoder) Parameters(idx *index.Index, match *matcher.Result, req S
 	smoothHighOrderVoiced(spectrum, worldcodec.SpectrumDims, outF0, 24, cfg.HighOrderSmooth)
 	enhanceModulation(spectrum, worldcodec.SpectrumDims, outF0, req.ReferenceLevel, cfg.ModBoost)
 
-	c := worldcodec.New(idx.SampleRate, idx.FFTSize, worldcodec.SpectrumDims)
+	c := worldcodec.Acquire(idx.SampleRate, idx.FFTSize, worldcodec.SpectrumDims)
+	defer worldcodec.Release(c)
 	before := make([]float64, bins)
 	quietDB := cfg.QuietLevelDB
 	if quietDB <= 0 {

@@ -51,8 +51,13 @@ func HalfToFloat32(value uint16) float32 {
 // RoundToHalf quantizes each value through binary16 and decodes back to float32.
 func RoundToHalf(values []float32) []float32 {
 	out := make([]float32, len(values))
-	for i, value := range values {
-		out[i] = HalfToFloat32(Float32ToHalf(value))
-	}
+	copy(out, values)
+	RoundToHalfInPlace(out)
 	return out
+}
+
+func RoundToHalfInPlace(values []float32) {
+	for i, value := range values {
+		values[i] = HalfToFloat32(Float32ToHalf(value))
+	}
 }

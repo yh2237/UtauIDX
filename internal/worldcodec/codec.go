@@ -5,6 +5,7 @@ package worldcodec
 import (
 	"math"
 	"sort"
+	"sync"
 )
 
 const (
@@ -34,9 +35,13 @@ type Codec struct {
 	codeMelAxis         []float64
 	codeFreqAxis        []float64
 	codeBasis           []float64
+	codeInterpIndex     []int
+	codeInterpWeight    []float64
 	decodeMelAxis       []float64
 	decodeFreqAxis      []float64
 	decodeBasis         []float64
+	decodeInterpIndex   []int
+	decodeInterpWeight  []float64
 	apBands             int
 
 	logSpectrum []float64
@@ -52,6 +57,27 @@ type Codec struct {
 	apInterp    []float64
 }
 
+var codecPools sync.Map
+
+func Acquire(rate, fftSize, dims int) *Codec {
+	key := [3]int{rate, fftSize, dims}
+	loaded, ok := codecPools.Load(key)
+	if !ok {
+		loaded, _ = codecPools.LoadOrStore(key, &sync.Pool{New: func() any { return New(rate, fftSize, dims) }})
+	}
+	return loaded.(*sync.Pool).Get().(*Codec)
+}
+
+func Release(codec *Codec) {
+	if codec == nil {
+		return
+	}
+	key := [3]int{codec.rate, codec.fftSize, codec.dims}
+	if loaded, ok := codecPools.Load(key); ok {
+		loaded.(*sync.Pool).Put(codec)
+	}
+}
+
 // New constructs a Codec for the given sample rate, FFT size, and spectral coding dimensions.
 func New(rate, fftSize, dims int) *Codec {
 	half := fftSize / 2
@@ -59,27 +85,31 @@ func New(rate, fftSize, dims int) *Codec {
 	floor, ceil := toMel(codecFloorHz), toMel(math.Min(float64(rate)/2, codecCeilHz))
 	apBands := max(0, int(math.Min(apUpperLimitHz, float64(rate)/2-apIntervalHz)/apIntervalHz))
 	c := &Codec{
-		rate:           rate,
-		fftSize:        fftSize,
-		dims:           dims,
-		codeMelAxis:    make([]float64, half),
-		codeFreqAxis:   make([]float64, half+1),
-		codeBasis:      make([]float64, dims*half),
-		decodeMelAxis:  make([]float64, half+2),
-		decodeFreqAxis: make([]float64, half+1),
-		decodeBasis:    make([]float64, dims*half),
-		apBands:        apBands,
-		logSpectrum:    make([]float64, half+1),
-		codeMel:        make([]float64, half),
-		codeV:          make([]float64, half),
-		decodeOut:      make([]float64, half),
-		decodeMel:      make([]float64, half+2),
-		decodeValue:    make([]float64, half+1),
-		apLog:          make([]float64, half+1),
-		apAxis:         make([]float64, apBands+2),
-		apValues:       make([]float64, apBands+2),
-		apFreq:         make([]float64, half+1),
-		apInterp:       make([]float64, half+1),
+		rate:               rate,
+		fftSize:            fftSize,
+		dims:               dims,
+		codeMelAxis:        make([]float64, half),
+		codeFreqAxis:       make([]float64, half+1),
+		codeBasis:          make([]float64, dims*half),
+		codeInterpIndex:    make([]int, half),
+		codeInterpWeight:   make([]float64, half),
+		decodeMelAxis:      make([]float64, half+2),
+		decodeFreqAxis:     make([]float64, half+1),
+		decodeBasis:        make([]float64, dims*half),
+		decodeInterpIndex:  make([]int, half+1),
+		decodeInterpWeight: make([]float64, half+1),
+		apBands:            apBands,
+		logSpectrum:        make([]float64, half+1),
+		codeMel:            make([]float64, half),
+		codeV:              make([]float64, half),
+		decodeOut:          make([]float64, half),
+		decodeMel:          make([]float64, half+2),
+		decodeValue:        make([]float64, half+1),
+		apLog:              make([]float64, half+1),
+		apAxis:             make([]float64, apBands+2),
+		apValues:           make([]float64, apBands+2),
+		apFreq:             make([]float64, half+1),
+		apInterp:           make([]float64, half+1),
 	}
 	for i := 0; i < half; i++ {
 		mel := (ceil-floor)*float64(i)/float64(half) + floor
@@ -92,6 +122,8 @@ func New(rate, fftSize, dims int) *Codec {
 		c.codeFreqAxis[i] = toMel(hz)
 		c.decodeFreqAxis[i] = hz
 	}
+	prepareInterpolation(c.codeFreqAxis, c.codeMelAxis, c.codeInterpIndex, c.codeInterpWeight)
+	prepareInterpolation(c.decodeMelAxis, c.decodeFreqAxis, c.decodeInterpIndex, c.decodeInterpWeight)
 	codeScale := 2 / math.Sqrt(float64(fftSize)) / math.Sqrt(float64(half))
 	decodeScale := math.Sqrt(float64(fftSize)) * math.Sqrt(float64(half))
 	for k := 0; k < dims; k++ {
@@ -129,7 +161,7 @@ func (c *Codec) CodeSpectrum(spectrum, coded []float64) {
 	for i, v := range spectrum[:half+1] {
 		logSpectrum[i] = math.Log(v)
 	}
-	mel := interp1Into(c.codeFreqAxis, logSpectrum, c.codeMelAxis, c.codeMel[:half])
+	mel := interpPrepared(logSpectrum, c.codeInterpIndex, c.codeInterpWeight, c.codeMel[:half])
 	v := c.codeV[:half]
 	if half%2 != 0 {
 		clear(v)
@@ -168,7 +200,7 @@ func (c *Codec) DecodeSpectrum(coded, spectrum []float64) {
 		mel[2+i*2] = out[half-i-1]
 	}
 	mel[0], mel[half+1] = mel[1], mel[half]
-	values := interp1Into(c.decodeMelAxis, mel, c.decodeFreqAxis, c.decodeValue[:half+1])
+	values := interpPrepared(mel, c.decodeInterpIndex, c.decodeInterpWeight, c.decodeValue[:half+1])
 	for i, v := range values {
 		spectrum[i] = math.Exp(v / float64(half))
 	}
@@ -235,6 +267,22 @@ func interp1Into(x, y, xi, out []float64) []float64 {
 		k := sort.Search(len(x), func(j int) bool { return x[j] > v })
 		k = min(max(k, 1), len(x)-1)
 		out[i] = y[k-1] + (v-x[k-1])/(x[k]-x[k-1])*(y[k]-y[k-1])
+	}
+	return out
+}
+
+func prepareInterpolation(x, xi []float64, indices []int, weights []float64) {
+	for i, v := range xi {
+		k := sort.Search(len(x), func(j int) bool { return x[j] > v })
+		k = min(max(k, 1), len(x)-1)
+		indices[i] = k
+		weights[i] = (v - x[k-1]) / (x[k] - x[k-1])
+	}
+}
+
+func interpPrepared(y []float64, indices []int, weights, out []float64) []float64 {
+	for i, k := range indices {
+		out[i] = y[k-1] + weights[i]*(y[k]-y[k-1])
 	}
 	return out
 }
