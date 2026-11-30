@@ -166,7 +166,10 @@ func Match(idx *index.Index, query Query, opts Options) (*Result, error) {
 		return nil, fmt.Errorf("matcher: similarity block is too large")
 	}
 	sim := make([]float32, blockRows*n)
-	chanSim := make([]float32, len(sim))
+	var chanSim []float32
+	if len(channels) > 1 {
+		chanSim = make([]float32, len(sim))
+	}
 	norm := make([]float32, blockRows*maxDims)
 	_, revMask := reversedFrameMask(idx)
 	var skipMask []bool
@@ -191,12 +194,18 @@ func Match(idx *index.Index, query Query, opts Options) (*Result, error) {
 		first, last := max(0, start-ContextFrames), min(query.Frames, end+ContextFrames)
 		rows := last - first
 		block := sim[:rows*n]
-		clear(block)
-		for _, ch := range channels {
+		for channelIndex, ch := range channels {
 			normalizeBlock(norm, ch.values, first, rows, ch.dims)
-			tensor.SGEMMPacked(chanSim[:len(block)], norm[:rows*ch.dims], ch.packed, rows, 1)
-			for i := range block {
-				block[i] += ch.weight * chanSim[i]
+			if channelIndex == 0 {
+				tensor.SGEMMPacked(block, norm[:rows*ch.dims], ch.packed, rows, 1)
+				for i := range block {
+					block[i] *= ch.weight
+				}
+			} else {
+				tensor.SGEMMPacked(chanSim[:len(block)], norm[:rows*ch.dims], ch.packed, rows, 1)
+				for i := range block {
+					block[i] += ch.weight * chanSim[i]
+				}
 			}
 		}
 		for t := first; t < last; t++ {
