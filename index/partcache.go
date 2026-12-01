@@ -54,9 +54,9 @@ func OpenPartCache(dir string) *PartCache {
 }
 
 func worldKey(data []byte, targetRate int, startMS, endMS float64, reversed bool) string {
-	tag := "world\x00v1\x00"
+	tag := "world\x00v2\x00"
 	if reversed {
-		tag = "world\x00v1\x00rev\x00"
+		tag = "world\x00v2\x00rev\x00"
 	}
 	return partKey(fmt.Sprintf("%s%d\x00%g\x00%g\x00", tag, targetRate, startMS, endMS), data)
 }

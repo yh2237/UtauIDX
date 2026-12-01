@@ -43,9 +43,38 @@ func sourceKey(entries []speechpool.Entry) (string, error) {
 
 func cacheKey(spec IndexSpec, source string, models []encoder.Encoder, mode speechpool.PoolMode, reversed bool) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "hybrid-v2\x00%s\x00%s\x00%s\x00%s\x00%s\x00%t", filepath.Clean(spec.BankRoot), spec.Color, spec.Tone, source, mode, reversed)
+	fmt.Fprintf(h, "hybrid-v3\x00%s\x00%s\x00%s\x00%s\x00%s\x00%t", filepath.Clean(spec.BankRoot), spec.Color, spec.Tone, source, mode, reversed)
 	for _, model := range models {
 		fmt.Fprintf(h, "\x00%s:%d", model.ID(), model.Dims())
+	}
+	return hex.EncodeToString(h.Sum(nil))[:24]
+}
+
+func babbleCacheKey(bankRoot, source string) string {
+	var otoPaths []string
+	_ = filepath.WalkDir(bankRoot, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if strings.EqualFold(d.Name(), "oto.ini") {
+			otoPaths = append(otoPaths, path)
+		}
+		return nil
+	})
+	if len(otoPaths) == 0 {
+		return source
+	}
+	sort.Strings(otoPaths)
+	h := sha256.New()
+	fmt.Fprintf(h, "%s\x00", source)
+	for _, p := range otoPaths {
+		if st, err := os.Stat(p); err == nil {
+			rel, err := filepath.Rel(bankRoot, p)
+			if err != nil {
+				rel = p
+			}
+			fmt.Fprintf(h, "%s\x00%d\x00%d\x00", filepath.ToSlash(rel), st.Size(), st.ModTime().UnixNano())
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil))[:24]
 }
@@ -253,9 +282,10 @@ type hybridBabbleManifest struct {
 }
 
 func (s *Service) babbleEntries(ctx context.Context, bankRoot, source string, files []speechpool.Entry, report func(Stage, int, int)) ([]speechpool.Entry, error) {
-	dir := filepath.Join(s.cfg.CacheDir, "babble", "oto-babble-v2-"+source)
+	bkey := babbleCacheKey(bankRoot, source)
+	dir := filepath.Join(s.cfg.CacheDir, "babble", "oto-babble-v3-"+bkey)
 	if s.cfg.CacheDir == "" {
-		dir = filepath.Join(bankRoot, ".utauidx-babble-v2-"+source)
+		dir = filepath.Join(bankRoot, ".utauidx-babble-v3-"+bkey)
 	}
 	summaryPath := filepath.Join(dir, "babble_summary.json")
 	if data, err := os.ReadFile(summaryPath); err == nil {

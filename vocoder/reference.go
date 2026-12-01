@@ -192,38 +192,56 @@ func ReferenceLevels(samples []float64, sampleRate, rows int) []float64 {
 	return levels
 }
 
-// ReferenceF0 smooths log pitch over 20 ms and interpolates it to the WORLD grid.
+// ReferenceF0 smooths log pitch within contiguous voiced islands (7.5 ms sigma)
+// and interpolates it to the 5 ms WORLD grid without bleeding across unvoiced gaps.
 func ReferenceF0(f0 []float32, f0FrameMS float64, frames int) []float64 {
 	if frames <= 0 || frames > math.MaxInt/worldcodec.SubFrames {
 		return nil
 	}
 	out := make([]float64, frames*worldcodec.SubFrames)
-	if f0FrameMS <= 0 || !finite(f0FrameMS) {
+	if len(f0) == 0 || f0FrameMS <= 0 || !finite(f0FrameMS) {
 		return out
 	}
-	var times, logF0 []float64
-	voicedness := make([]float64, len(f0))
-	axis := make([]float64, len(f0))
-	for i, v := range f0 {
-		axis[i] = float64(i) * f0FrameMS
-		if v > 60 {
-			voicedness[i] = 1
-			times = append(times, axis[i])
-			logF0 = append(logF0, math.Log(float64(v)))
+	n := len(f0)
+	logSmoothed := make([]float64, n)
+	voiced := make([]float64, n)
+	sigmaSteps := 7.5 / f0FrameMS
+	for i := 0; i < n; {
+		if f0[i] <= 60 {
+			i++
+			continue
 		}
+		j := i
+		for j < n && f0[j] > 60 {
+			voiced[j] = 1
+			j++
+		}
+		seg := make([]float64, j-i)
+		for k := i; k < j; k++ {
+			seg[k-i] = math.Log(float64(f0[k]))
+		}
+		sm := worldcodec.GaussianFilter(seg, sigmaSteps)
+		for k := i; k < j; k++ {
+			logSmoothed[k] = sm[k-i]
+		}
+		i = j
 	}
-	if len(times) == 0 {
-		return out
-	}
-	filled := make([]float64, len(f0))
-	for i, t := range axis {
-		filled[i] = worldcodec.InterpClamped(times, logF0, t)
-	}
-	smoothed := worldcodec.GaussianFilter(filled, 20/f0FrameMS)
-	for i := range out {
-		t := float64(i) * worldcodec.WorldFrameMS
-		if worldcodec.InterpClamped(axis, voicedness, t) > 0.5 {
-			out[i] = math.Exp(worldcodec.InterpClamped(axis, smoothed, t))
+	for r := range out {
+		t := float64(r) * worldcodec.WorldFrameMS / f0FrameMS
+		i0 := min(max(int(math.Floor(t)), 0), n-1)
+		i1 := min(i0+1, n-1)
+		frac := max(0, min(1, t-float64(i0)))
+		if voiced[i0]*(1-frac)+voiced[i1]*frac > 0.5 {
+			var lf float64
+			switch {
+			case voiced[i0] > 0.5 && voiced[i1] > 0.5:
+				lf = logSmoothed[i0]*(1-frac) + logSmoothed[i1]*frac
+			case voiced[i0] > 0.5:
+				lf = logSmoothed[i0]
+			default:
+				lf = logSmoothed[i1]
+			}
+			out[r] = math.Exp(lf)
 		}
 	}
 	return out

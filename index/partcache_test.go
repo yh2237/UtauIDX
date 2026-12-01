@@ -36,7 +36,7 @@ func TestPartCacheReusesWorldAndExistingChannels(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ prefix, suffix, magic string }{
-		{"world\x00v1\x0016000\x000\x00160\x00", ".world", worldMagic},
+		{"world\x00v2\x0016000\x000\x00160\x00", ".world", worldMagic},
 		{"chan\x00v1\x00ChannelA\x00", ".chan", chanMagic},
 	} {
 		key := fmt.Sprintf("%x", sha256.Sum256(append([]byte(tc.prefix), wavBytes...)))

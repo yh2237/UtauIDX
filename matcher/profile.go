@@ -94,6 +94,47 @@ func computeCos1Masked(packed *tensor.PackedB, indexFrames, dims int, queryVals 
 	return total / float64(queryFrames)
 }
 
+func computeCos1HybridMasked(packed *tensor.PackedB, indexFrames, dims int, rawVals, worldVals []float32, queryFrames int, worldMask, skip []bool) float64 {
+	if packed == nil || indexFrames <= 0 || queryFrames <= 0 || dims <= 0 ||
+		queryFrames > len(rawVals)/dims || queryFrames > len(worldVals)/dims || len(worldMask) != indexFrames {
+		return 0
+	}
+	const blockRows = 64
+	norm := make([]float32, min(queryFrames, blockRows)*dims)
+	rawSim := make([]float32, min(queryFrames, blockRows)*indexFrames)
+	worldSim := make([]float32, min(queryFrames, blockRows)*indexFrames)
+	var total float64
+	for first := 0; first < queryFrames; first += blockRows {
+		rows := min(blockRows, queryFrames-first)
+		normalizeBlock(norm, rawVals, first, rows, dims)
+		tensor.SGEMMPacked(rawSim[:rows*indexFrames], norm[:rows*dims], packed, rows, 1)
+		normalizeBlock(norm, worldVals, first, rows, dims)
+		tensor.SGEMMPacked(worldSim[:rows*indexFrames], norm[:rows*dims], packed, rows, 1)
+		for row := range rows {
+			off := row * indexFrames
+			best := float32(math.Inf(-1))
+			found := false
+			for j := range indexFrames {
+				if skip != nil && j < len(skip) && skip[j] {
+					continue
+				}
+				v := rawSim[off+j]
+				if worldMask[j] {
+					v = worldSim[off+j]
+				}
+				if !found || v > best {
+					best = v
+					found = true
+				}
+			}
+			if found {
+				total += float64(best)
+			}
+		}
+	}
+	return total / float64(queryFrames)
+}
+
 func reversedFrameMask(idx *index.Index) (int, []bool) {
 	if idx == nil || len(idx.Files) == 0 {
 		if idx == nil {
@@ -154,12 +195,17 @@ func ComputeAutoProfile(idx *index.Index, query Query) AutoProfile {
 		}
 	}
 	forwardFrames, revMask := reversedFrameMask(idx)
+	worldMask := hybridWorldLaneMask(idx)
 	cos1 := func(id string) float64 {
 		packed, ok := idx.PackedChannel(id)
 		if !ok {
 			return 0
 		}
-		return computeCos1Masked(packed, idx.Frames, idx.ChannelDims(id), query.Channels[id], query.Frames, revMask)
+		dims := idx.ChannelDims(id)
+		if worldMask != nil && len(query.WorldChannels[id]) >= query.Frames*dims {
+			return computeCos1HybridMasked(packed, idx.Frames, dims, query.Channels[id], query.WorldChannels[id], query.Frames, worldMask, revMask)
+		}
+		return computeCos1Masked(packed, idx.Frames, dims, query.Channels[id], query.Frames, revMask)
 	}
 	if primary != "" {
 		p.Cos1W6 = cos1(primary)

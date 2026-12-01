@@ -7,7 +7,11 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
+	"unicode/utf8"
 
+	"github.com/yh2237/audiodsp/stretch"
 	"github.com/yh2237/audiodsp/wav"
 )
 
@@ -94,27 +98,150 @@ func OLABabbleEntries(summary BabbleSummary) []Entry {
 	return entries
 }
 
+type olaClip struct {
+	samples    []float64
+	attack     int
+	voicedHead bool
+	voicedTail int
+}
+
+func olaSamplesAt(ms float64, sr int) int {
+	return max(0, int(math.Round(ms*float64(sr)/1000.0)))
+}
+
+func olaRMS(s []float64) float64 {
+	if len(s) == 0 {
+		return 0
+	}
+	var energy float64
+	for _, v := range s {
+		energy += v * v
+	}
+	return math.Sqrt(energy / float64(len(s)))
+}
+
+func olaRaisedCosine(i, width int) float64 {
+	if width < 2 {
+		return 0
+	}
+	return 0.5 - 0.5*math.Cos(math.Pi*float64(i)/float64(width-1))
+}
+
+func olaFadeTail(buf []float64, n int) {
+	if len(buf) == 0 || n <= 0 {
+		return
+	}
+	tail := buf[len(buf)-min(n, len(buf)):]
+	for i := range tail {
+		tail[i] *= olaRaisedCosine(len(tail)-1-i, len(tail))
+	}
+}
+
+func olaNormCorr(a, b []float64) float64 {
+	var dot, aa, bb float64
+	for i, x := range a {
+		y := b[i]
+		dot += x * y
+		aa += x * x
+		bb += y * y
+	}
+	if aa == 0 || bb == 0 {
+		return 0
+	}
+	c := dot / math.Sqrt(aa*bb)
+	if math.IsNaN(c) || math.IsInf(c, 0) {
+		return 0
+	}
+	return c
+}
+
+// olaJoinLag searches symmetric [-search, +search] lags between tail and head.
+// Negative lag drops tail samples; positive lag skips head samples.
+func olaJoinLag(tail, head []float64, overlap, search int) int {
+	if overlap <= 0 || len(tail) < overlap || len(head) < overlap {
+		return 0
+	}
+	best, score := 0, olaNormCorr(tail[len(tail)-overlap:], head[:overlap])
+	lo := -min(search, len(tail)-overlap)
+	hi := min(search, len(head)-overlap)
+	for shift := lo; shift <= hi; shift++ {
+		tailEnd, headStart := len(tail)+min(shift, 0), max(shift, 0)
+		c := olaNormCorr(tail[tailEnd-overlap:tailEnd], head[headStart:headStart+overlap])
+		absShift, absBest := max(shift, -shift), max(best, -best)
+		if c > score+1e-12 || (math.Abs(c-score) <= 1e-12 && (absShift < absBest || (absShift == absBest && shift < best))) {
+			best, score = shift, c
+		}
+	}
+	if score < 0.5 {
+		return 0
+	}
+	return best
+}
+
+func olaOverlap(tail []float64, clip olaClip, sr int) (overlap, lag int) {
+	if clip.voicedHead {
+		overlap = min(olaSamplesAt(10, sr), len(tail), len(clip.samples)/3)
+		return overlap, olaJoinLag(tail, clip.samples, overlap, olaSamplesAt(5, sr))
+	}
+	return min(olaSamplesAt(4, sr), len(tail), clip.attack), 0
+}
+
+func appendOLA(dst []float64, clip olaClip, overlap, lag int) []float64 {
+	tailDrop, headSkip := max(0, -lag), max(0, lag)
+	dst = dst[:len(dst)-tailDrop]
+	src := clip.samples[headSkip:]
+	for i := range overlap {
+		w := olaRaisedCosine(i, overlap)
+		at := len(dst) - overlap + i
+		dst[at] += w * (src[i] - dst[at])
+	}
+	return append(dst, src[overlap:]...)
+}
+
+func joinOLAUnit(buf []float64, clip olaClip, prevTail, sr int) []float64 {
+	if len(clip.samples) == 0 {
+		return buf
+	}
+	tailWindow := buf[len(buf)-min(prevTail, len(buf)):]
+	overlap, lag := olaOverlap(tailWindow, clip, sr)
+	if overlap < 2 {
+		if clip.voicedHead {
+			width := min(olaSamplesAt(5, sr), len(clip.samples))
+			for i := range width {
+				clip.samples[i] *= olaRaisedCosine(i, width)
+			}
+		} else {
+			// Bridge to the first sample in quiet pre-roll when the consonant onset begins at the cut.
+			width := max(2, olaSamplesAt(2, sr))
+			olaFadeTail(buf, width)
+			first := clip.samples[0]
+			for i := range width {
+				buf = append(buf, olaRaisedCosine(i, width)*first)
+			}
+		}
+		return append(buf, clip.samples...)
+	}
+	return appendOLA(buf, clip, overlap, lag)
+}
+
 func renderOLAPhrase(steps []babbleStep, wavCache map[string]*wavCacheEntry, sr int) []float64 {
-	lead := max(1, int(math.Round(float64(sr)*0.040)))
-	xfadeSamples := max(8, int(math.Round(float64(sr)*0.020)))
-	searchWin := max(4, int(math.Round(float64(sr)*0.005)))
-	fadeOutSamples := max(4, int(math.Round(float64(sr)*0.015)))
-	fadeInSamples := max(4, int(math.Round(float64(sr)*0.005)))
+	lead := max(1, olaSamplesAt(40, sr))
+	fadeOutSamples := max(4, olaSamplesAt(15, sr))
+	fadeInSamples := max(4, olaSamplesAt(5, sr))
 
 	buf := make([]float64, lead)
+	prevTail := 0
 	justPaused := true
 	hasAudio := false
 
 	for _, st := range steps {
 		if st.Pause || st.Unit == nil {
 			if !justPaused {
-				fo := min(fadeOutSamples, len(buf))
-				for k := range fo {
-					buf[len(buf)-fo+k] *= math.Cos(0.5 * math.Pi * float64(k) / float64(fo))
-				}
+				olaFadeTail(buf, fadeOutSamples)
 			}
-			pauseLen := max(1, int(math.Round(st.DurationMS*float64(sr)/1000.0)))
+			pauseLen := max(1, olaSamplesAt(st.DurationMS, sr))
 			buf = append(buf, make([]float64, pauseLen)...)
+			prevTail = 0
 			justPaused = true
 			continue
 		}
@@ -122,85 +249,52 @@ func renderOLAPhrase(steps []babbleStep, wavCache map[string]*wavCacheEntry, sr 
 		if wc == nil || wc.SampleRate != sr || len(wc.Samples) == 0 {
 			continue
 		}
-		seg := renderOLAUnit(*st.Unit, wc.Samples, sr, st.DurationMS)
-		if len(seg) < xfadeSamples*2 {
+		clip := renderOLAUnit(*st.Unit, wc.Samples, sr, st.DurationMS)
+		if len(clip.samples) < max(8, olaSamplesAt(15, sr)) {
 			continue
-		}
-		var ss float64
-		for _, v := range seg {
-			ss += v * v
-		}
-		rms := math.Sqrt(ss/float64(len(seg)) + 1e-12)
-		gain := math.Max(0.5, math.Min(2.0, 0.10/rms))
-		for i := range seg {
-			seg[i] *= gain
 		}
 
 		hasAudio = true
-		if justPaused || len(buf) < xfadeSamples+searchWin {
-			fi := min(fadeInSamples, len(seg))
-			for k := range fi {
-				seg[k] *= math.Sin(0.5 * math.Pi * float64(k) / float64(fi))
+		if justPaused || prevTail < 2 {
+			if clip.voicedHead {
+				fi := min(fadeInSamples, len(clip.samples))
+				for k := range fi {
+					clip.samples[k] *= olaRaisedCosine(k, fi)
+				}
+			} else if clip.attack >= 2 {
+				fi := min(olaSamplesAt(2, sr), clip.attack)
+				for k := range fi {
+					clip.samples[k] *= olaRaisedCosine(k, fi)
+				}
 			}
-			buf = append(buf, seg...)
+			before := len(buf)
+			buf = append(buf, clip.samples...)
+			prevTail = min(clip.voicedTail, len(buf)-before)
 			justPaused = false
 			continue
 		}
 
-		xf := min(xfadeSamples, len(seg)/3)
-		bestShift := 0
-		bestCorr := -1e9
-		for shift := -searchWin; shift <= searchWin; shift += 2 {
-			bStart := len(buf) - xf + shift
-			if bStart < 0 || bStart+xf > len(buf) {
-				continue
-			}
-			var dot, na, nb float64
-			for k := 0; k < xf; k += 2 {
-				a := buf[bStart+k]
-				b := seg[k]
-				dot += a * b
-				na += a * a
-				nb += b * b
-			}
-			c := dot / (math.Sqrt(na*nb) + 1e-12)
-			if c > bestCorr {
-				bestCorr = c
-				bestShift = shift
-			}
-		}
-		bStart := len(buf) - xf + bestShift
-		if bStart < 0 || bStart+xf > len(buf) {
-			bStart = len(buf) - xf
-		}
-		buf = buf[:bStart+xf]
-		for k := range xf {
-			t := float64(k) / float64(xf)
-			gA := math.Cos(0.5 * math.Pi * t)
-			gB := math.Sin(0.5 * math.Pi * t)
-			buf[bStart+k] = buf[bStart+k]*gA + seg[k]*gB
-		}
-		buf = append(buf, seg[xf:]...)
+		before := len(buf)
+		buf = joinOLAUnit(buf, clip, prevTail, sr)
+		prevTail = min(clip.voicedTail, max(0, len(buf)-before))
 	}
 
 	if !hasAudio {
 		return nil
 	}
-	fo := min(fadeOutSamples, len(buf))
-	for k := range fo {
-		buf[len(buf)-fo+k] *= math.Cos(0.5 * math.Pi * float64(k) / float64(fo))
-	}
+	olaFadeTail(buf, fadeOutSamples)
 	buf = append(buf, make([]float64, lead)...)
 	return buf
 }
 
-// renderOLAUnit copies the fixed/consonant region verbatim and adjusts only the vowel tail with WSOLA.
-func renderOLAUnit(u babbleUnit, samples []float64, sr int, targetDurMS float64) []float64 {
+// renderOLAUnit copies the fixed/consonant region verbatim and adjusts the vowel tail
+// (both expansion and compression) with WSOLA and a short edge blend.
+func renderOLAUnit(u babbleUnit, samples []float64, sr int, targetDurMS float64) olaClip {
 	endMS := SourceEndMS(u.DurMS, u.Entry.Offset, u.Entry.Blank)
-	sIdx := max(0, int(math.Round(u.Entry.Offset*float64(sr)/1000.0)))
-	eIdx := min(len(samples), int(math.Round(endMS*float64(sr)/1000.0)))
+	sIdx := max(0, olaSamplesAt(u.Entry.Offset, sr))
+	eIdx := min(len(samples), olaSamplesAt(endMS, sr))
 	if eIdx <= sIdx {
-		return nil
+		return olaClip{}
 	}
 	consMS := max(u.Entry.Fixed, u.Entry.Preutterance)
 	if consMS > u.SegMS*0.7 {
@@ -209,102 +303,94 @@ func renderOLAUnit(u babbleUnit, samples []float64, sr int, targetDurMS float64)
 	if consMS < 0 {
 		consMS = 0
 	}
-	consSamples := int(math.Round(consMS * float64(sr) / 1000.0))
-	consEnd := min(eIdx, sIdx+consSamples)
-
-	targetSamples := int(math.Round(targetDurMS * float64(sr) / 1000.0))
-	minTarget := (consEnd - sIdx) + int(float64(sr)*0.025)
-	if targetSamples < minTarget {
-		targetSamples = minTarget
+	fixed := min(eIdx-sIdx, olaSamplesAt(consMS, sr))
+	body := slices.Clone(samples[sIdx:eIdx])
+	if fixed < len(body) {
+		vowel := body[fixed:]
+		target := max(olaSamplesAt(25, sr), olaSamplesAt(targetDurMS, sr)-fixed)
+		if target != len(vowel) && target > 0 {
+			retimed := stretch.WSOLA(vowel, target, sr)
+			edge := min(olaSamplesAt(3, sr), len(retimed)/2, len(vowel)/2)
+			for i := range edge {
+				w := 1 - olaRaisedCosine(i, edge)
+				retimed[i] += w * (vowel[i] - retimed[i])
+				j, k := len(retimed)-1-i, len(vowel)-1-i
+				retimed[j] += w * (vowel[k] - retimed[j])
+			}
+			body = append(body[:fixed], retimed...)
+		}
 	}
-	vowelTarget := targetSamples - (consEnd - sIdx)
 
-	out := make([]float64, 0, targetSamples)
-	out = append(out, samples[sIdx:consEnd]...)
-	if vowelTarget > 0 && consEnd < eIdx {
-		out = append(out, wsolaStretch(samples, consEnd, eIdx, vowelTarget, sr)...)
+	level := olaRMS(body)
+	gain := math.Max(0.5, math.Min(2.0, 0.10/math.Sqrt(level*level+1e-12)))
+	for i := range body {
+		body[i] *= gain
 	}
-	return out
+
+	voicedHead, hasVoicedTail := classifyOLAUnitEdges(u)
+	attack := min(len(body), olaSamplesAt(4, sr))
+	threshold := max(0.003, 0.12*olaRMS(body))
+	for i, x := range body[:attack] {
+		if math.Abs(x) >= threshold {
+			attack = i
+			break
+		}
+	}
+	clip := olaClip{samples: body, attack: attack, voicedHead: voicedHead}
+	if hasVoicedTail {
+		clip.voicedTail = max(0, len(body)-fixed)
+	}
+	return clip
 }
 
-func wsolaStretch(src []float64, start, end, targetLen, sr int) []float64 {
-	inLen := end - start
-	if targetLen <= 0 || inLen <= 0 {
-		return nil
+func classifyOLAUnitEdges(u babbleUnit) (voicedHead, voicedTail bool) {
+	if len(u.Tokens) == 0 {
+		return false, false
 	}
-	if inLen <= 64 || targetLen <= inLen {
-		out := make([]float64, targetLen)
-		for i := range targetLen {
-			out[i] = src[start+min(inLen-1, i)]
-		}
-		return out
+	first := strings.TrimRight(strings.ToLower(strings.Trim(u.Tokens[0], "*-・_")), "0123456789'-")
+	last := strings.TrimRight(strings.ToLower(strings.Trim(u.Tokens[len(u.Tokens)-1], "*-・_")), "0123456789'-")
+	if len(u.Tokens) == 1 {
+		voicedHead = isOLAVowelToken(first)
+		voicedTail = hasOLAVowelEnding(last)
+		return voicedHead, voicedTail
 	}
-	win := int(math.Round(float64(sr) * 0.024))
-	if win%2 == 1 {
-		win++
-	}
-	if win < 32 {
-		win = 32
-	}
-	if win >= inLen {
-		out := make([]float64, targetLen)
-		for i := range targetLen {
-			out[i] = src[start+min(inLen-1, i)]
-		}
-		return out
-	}
-	hop := win / 2
-	search := max(2, int(math.Round(float64(sr)*0.006)))
+	// Multi-token (e.g. VCV "a ka" or English "a k"): leading vowel is voiced when preutterance covers it.
+	voicedHead = isOLAVowelToken(first) && u.Entry.Preutterance >= 30
+	voicedTail = hasOLAVowelEnding(last)
+	return voicedHead, voicedTail
+}
 
-	hann := make([]float64, win)
-	for i := range win {
-		hann[i] = 0.5 * (1.0 - math.Cos(2.0*math.Pi*float64(i)/float64(win)))
+func isOLAVowelToken(tok string) bool {
+	if tok == "" {
+		return false
 	}
-	out := make([]float64, targetLen+win)
-	wsum := make([]float64, targetLen+win)
+	switch tok {
+	case "a", "i", "u", "e", "o",
+		"あ", "い", "う", "え", "お", "ぁ", "ぃ", "ぅ", "ぇ", "ぉ",
+		"ア", "イ", "ウ", "エ", "オ", "ァ", "ィ", "ゥ", "ェ", "ォ",
+		"aa", "ae", "ah", "ao", "aw", "ax", "ay", "eh", "er", "ey",
+		"ih", "iy", "ow", "oy", "uh", "uw", "a:", "i:", "u:", "e:", "o:":
+		return true
+	}
+	return false
+}
 
-	ratio := float64(max(1, inLen-win)) / float64(max(1, targetLen-win))
-	prevEnd := start
-
-	for outPos := 0; outPos < targetLen; outPos += hop {
-		nominal := start + int(math.Round(float64(outPos)*ratio))
-		nominal = max(start, min(end-win, nominal))
-		bestPos := nominal
-		if outPos > 0 && inLen > win+search*2 {
-			refStart := max(start, min(end-hop, prevEnd))
-			bestCorr := -1e9
-			lo := max(start, nominal-search)
-			hi := min(end-win, nominal+search)
-			for cand := lo; cand <= hi; cand += 2 {
-				var dot, na, nb float64
-				for k := 0; k < hop; k += 2 {
-					a := src[refStart+k]
-					b := src[cand+k]
-					dot += a * b
-					na += a * a
-					nb += b * b
-				}
-				corr := dot / (math.Sqrt(na*nb) + 1e-12)
-				if corr > bestCorr {
-					bestCorr = corr
-					bestPos = cand
-				}
-			}
-		}
-		for k := range win {
-			w := hann[k]
-			out[outPos+k] += src[bestPos+k] * w
-			wsum[outPos+k] += w
-		}
-		prevEnd = bestPos + hop
+func hasOLAVowelEnding(tok string) bool {
+	if tok == "" {
+		return false
 	}
-	res := make([]float64, targetLen)
-	for i := range targetLen {
-		if wsum[i] > 1e-6 {
-			res[i] = out[i] / wsum[i]
-		} else {
-			res[i] = src[start+min(inLen-1, i)]
-		}
+	if isOLAVowelToken(tok) {
+		return true
 	}
-	return res
+	r, _ := utf8.DecodeLastRuneInString(tok)
+	switch r {
+	case 'a', 'i', 'u', 'e', 'o':
+		return true
+	}
+	// Hiragana / Katakana CV moras end in a vowel except ん/ン and っ/ッ.
+	if (r >= 'ぁ' && r <= 'ゔ' && r != 'ん' && r != 'っ') ||
+		(r >= 'ァ' && r <= 'ヴ' && r != 'ン' && r != 'ッ') {
+		return true
+	}
+	return false
 }

@@ -462,3 +462,19 @@ func TestSoftKneeLevelSupport(t *testing.T) {
 		t.Fatalf("expected quietCut attenuation >= 50 dB with SoftKneeLevel, got active=%.2f quiet=%.2f", activeDB, quietDB)
 	}
 }
+
+func TestReferenceF0IsolatesVoicedIslands(t *testing.T) {
+	// Two constant-pitch voiced islands (200 Hz and 400 Hz) separated by an unvoiced gap.
+	// Island-only smoothing must keep each island exact without bleeding across the unvoiced gap.
+	in := []float32{200, 200, 200, 0, 0, 400, 400, 400}
+	out := ReferenceF0(in, 10, 4) // 80 ms -> 16 rows at 5 ms
+	for _, row := range []int{0, 1, 2, 3, 4} {
+		near(t, out[row], 200)
+	}
+	for _, row := range []int{6, 7, 8} {
+		near(t, out[row], 0)
+	}
+	for _, row := range []int{10, 11, 12, 13, 14} {
+		near(t, out[row], 400)
+	}
+}

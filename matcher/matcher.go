@@ -57,8 +57,10 @@ type matchChannel struct {
 	packed      *tensor.PackedB
 	values      []float32
 	worldValues []float32
-	worldScale  float32
-	worldShift  float32
+	worldScaleV float32
+	worldShiftV float32
+	worldScaleU float32
+	worldShiftU float32
 	dims        int
 	weight      float32
 }
@@ -105,6 +107,20 @@ func Match(idx *index.Index, query Query, opts Options) (*Result, error) {
 		return nil, fmt.Errorf("matcher: no active channels shared by index and query")
 	}
 	normalizeWeights(effective, ids)
+	if opts.ReversedPenalty != nil && (math.IsNaN(*opts.ReversedPenalty) || *opts.ReversedPenalty < 0 || math.IsInf(*opts.ReversedPenalty, -1)) {
+		return nil, fmt.Errorf("matcher: invalid reversed penalty")
+	}
+	_, revMask := reversedFrameMask(idx)
+	var skipMask []bool
+	var revPenalty float32
+	switch {
+	case revMask != nil && ((opts.ReversedPenalty == nil && profile.IsSinusoidal) || (opts.ReversedPenalty != nil && math.IsInf(*opts.ReversedPenalty, 1))):
+		skipMask = revMask
+	case opts.ReversedPenalty != nil && !math.IsInf(*opts.ReversedPenalty, 1):
+		revPenalty = float32(*opts.ReversedPenalty)
+	case revMask != nil:
+		revPenalty = float32(DefaultReversedPenalty)
+	}
 	worldMask := hybridWorldLaneMask(idx)
 	hasWorldQuery := false
 	channels := make([]matchChannel, 0, len(ids))
@@ -116,7 +132,10 @@ func Match(idx *index.Index, query Query, opts Options) (*Result, error) {
 		}
 		channel.weight = float32(effective[id])
 		if worldMask != nil && len(channel.worldValues) >= query.Frames*channel.dims {
-			channel.worldScale, channel.worldShift = calibrateWorldLane(channel.packed, idx.Frames, channel.dims, channel.values, channel.worldValues, query.Frames, worldMask)
+			channel.worldScaleV, channel.worldShiftV, channel.worldScaleU, channel.worldShiftU = calibrateWorldLane(
+				channel.packed, idx.Frames, channel.dims, channel.values, channel.worldValues,
+				query.Frames, worldMask, skipMask, query.Voiced,
+			)
 			hasWorldQuery = true
 		}
 		maxDims = max(maxDims, channel.dims)
@@ -144,9 +163,6 @@ func Match(idx *index.Index, query Query, opts Options) (*Result, error) {
 		if !finiteNonnegative(opt.value) {
 			return nil, fmt.Errorf("matcher: invalid %s", opt.name)
 		}
-	}
-	if opts.ReversedPenalty != nil && (math.IsNaN(*opts.ReversedPenalty) || *opts.ReversedPenalty < 0 || math.IsInf(*opts.ReversedPenalty, -1)) {
-		return nil, fmt.Errorf("matcher: invalid reversed penalty")
 	}
 	if opts.TopK < 0 || opts.RankDecay > 1 || profile.RankDecay > 1 {
 		return nil, fmt.Errorf("matcher: invalid top K or rank decay")
@@ -184,17 +200,6 @@ func Match(idx *index.Index, query Query, opts Options) (*Result, error) {
 		worldSim = make([]float32, len(sim))
 	}
 	norm := make([]float32, blockRows*maxDims)
-	_, revMask := reversedFrameMask(idx)
-	var skipMask []bool
-	var revPenalty float32
-	switch {
-	case revMask != nil && ((opts.ReversedPenalty == nil && profile.IsSinusoidal) || (opts.ReversedPenalty != nil && math.IsInf(*opts.ReversedPenalty, 1))):
-		skipMask = revMask
-	case opts.ReversedPenalty != nil && !math.IsInf(*opts.ReversedPenalty, 1):
-		revPenalty = float32(*opts.ReversedPenalty)
-	case revMask != nil:
-		revPenalty = float32(DefaultReversedPenalty)
-	}
 	penalty := framePenalties(idx, opts, float32(profile.GlitchScale), revPenalty)
 	var decay []float32
 	if opts.TailPenalty > 0 {
@@ -220,9 +225,13 @@ func Match(idx *index.Index, query Query, opts Options) (*Result, error) {
 				tensor.SGEMMPacked(ws, norm[:rows*ch.dims], ch.packed, rows, 1)
 				for r := range rows {
 					rowOff := r * n
+					sc, sh := ch.worldScaleV, ch.worldShiftV
+					if query.Voiced != nil && !query.Voiced[first+r] {
+						sc, sh = ch.worldScaleU, ch.worldShiftU
+					}
 					for j := range n {
 						if worldMask[j] {
-							target[rowOff+j] = ws[rowOff+j]*ch.worldScale + ch.worldShift
+							target[rowOff+j] = ws[rowOff+j]*sc + sh
 						}
 					}
 				}
@@ -358,9 +367,13 @@ func topCandidates(idx *index.Index, block []float32, first, last, t, topK int, 
 		score := block[(t-first)*n+j]
 		if cw > 0 {
 			var total, count float32
+			basePos := idx.FramePosition(j)
 			for delta := -ContextFrames; delta <= ContextFrames; delta++ {
 				tt, jj := t+delta, j+delta
 				if tt < first || tt >= last || jj < 0 || jj >= n || idx.FileID[jj] != id {
+					continue
+				}
+				if int64(idx.FramePosition(jj)) != int64(basePos)+int64(delta) {
 					continue
 				}
 				w := float32(1)
@@ -516,18 +529,38 @@ func hybridWorldLaneMask(idx *index.Index) []bool {
 	return mask
 }
 
-// calibrateWorldLane computes an affine transform (scale, shift) aligning the WORLD lane's
-// per-frame top-1 similarity distribution (under worldVals) to the OLA lane's (under rawVals).
-func calibrateWorldLane(packed *tensor.PackedB, indexFrames, dims int, rawVals, worldVals []float32, queryFrames int, worldMask []bool) (float32, float32) {
-	if packed == nil || indexFrames <= 0 || dims <= 0 || queryFrames <= 0 || len(worldMask) != indexFrames {
+func affineCal(src, tgt []float64) (float32, float32) {
+	if len(src) < 3 || len(src) != len(tgt) {
 		return 1, 0
+	}
+	var sSum, sSq, tSum, tSq float64
+	for i := range src {
+		sSum += src[i]
+		sSq += src[i] * src[i]
+		tSum += tgt[i]
+		tSq += tgt[i] * tgt[i]
+	}
+	n := float64(len(src))
+	sMean, tMean := sSum/n, tSum/n
+	sStd := math.Sqrt(max(1e-6, sSq/n-sMean*sMean))
+	tStd := math.Sqrt(max(1e-6, tSq/n-tMean*tMean))
+	scale := float32(math.Max(0.7, math.Min(1.3, tStd/sStd)))
+	shift := float32(tMean) - scale*float32(sMean)
+	return scale, shift
+}
+
+// calibrateWorldLane computes voiced and unvoiced affine transforms aligning the WORLD lane's
+// per-frame top-1 similarity distribution (under worldVals) to the raw/OLA lane's (under rawVals),
+// excluding any skipped bank frames.
+func calibrateWorldLane(packed *tensor.PackedB, indexFrames, dims int, rawVals, worldVals []float32, queryFrames int, worldMask, skipMask, queryVoiced []bool) (scaleV, shiftV, scaleU, shiftU float32) {
+	if packed == nil || indexFrames <= 0 || dims <= 0 || queryFrames <= 0 || len(worldMask) != indexFrames {
+		return 1, 0, 1, 0
 	}
 	const blockRows = 64
 	norm := make([]float32, min(queryFrames, blockRows)*dims)
 	rawSim := make([]float32, min(queryFrames, blockRows)*indexFrames)
 	worldSim := make([]float32, min(queryFrames, blockRows)*indexFrames)
-	var oSum, oSq, wSum, wSq float64
-	var count int
+	var oV, wV, oU, wU []float64
 	for first := 0; first < queryFrames; first += blockRows {
 		rows := min(blockRows, queryFrames-first)
 		normalizeBlock(norm, rawVals, first, rows, dims)
@@ -538,6 +571,9 @@ func calibrateWorldLane(packed *tensor.PackedB, indexFrames, dims int, rawVals, 
 			off := r * indexFrames
 			oMax, wMax := float32(-1e9), float32(-1e9)
 			for j := range indexFrames {
+				if skipMask != nil && j < len(skipMask) && skipMask[j] {
+					continue
+				}
 				if worldMask[j] {
 					if v := worldSim[off+j]; v > wMax {
 						wMax = v
@@ -549,22 +585,21 @@ func calibrateWorldLane(packed *tensor.PackedB, indexFrames, dims int, rawVals, 
 				}
 			}
 			if oMax > -1e8 && wMax > -1e8 {
-				oSum += float64(oMax)
-				oSq += float64(oMax) * float64(oMax)
-				wSum += float64(wMax)
-				wSq += float64(wMax) * float64(wMax)
-				count++
+				if queryVoiced == nil || queryVoiced[first+r] {
+					oV = append(oV, float64(oMax))
+					wV = append(wV, float64(wMax))
+				} else {
+					oU = append(oU, float64(oMax))
+					wU = append(wU, float64(wMax))
+				}
 			}
 		}
 	}
-	if count == 0 {
-		return 1, 0
+	scaleV, shiftV = affineCal(wV, oV)
+	if len(wU) >= 5 {
+		scaleU, shiftU = affineCal(wU, oU)
+	} else {
+		scaleU, shiftU = scaleV, shiftV
 	}
-	oMean := oSum / float64(count)
-	wMean := wSum / float64(count)
-	oStd := math.Sqrt(max(1e-6, oSq/float64(count)-oMean*oMean))
-	wStd := math.Sqrt(max(1e-6, wSq/float64(count)-wMean*wMean))
-	scale := float32(math.Max(0.7, math.Min(1.3, oStd/wStd)))
-	shift := float32(oMean) - scale*float32(wMean)
-	return scale, shift
+	return scaleV, shiftV, scaleU, shiftU
 }

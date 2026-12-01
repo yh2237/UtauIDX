@@ -169,7 +169,7 @@ func TestServiceAutoSineSkipsRawEncoderAndReversal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := filepath.Join(cache, "babble", "oto-babble-v2-"+source)
+	dir := filepath.Join(cache, "babble", "oto-babble-v3-"+babbleCacheKey(bank, source))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -241,6 +241,27 @@ func TestServiceBuildProgressMonotonicAcrossStages(t *testing.T) {
 		if !stages[stage] {
 			t.Errorf("missing stage %s", stage)
 		}
+	}
+}
+
+func TestBabbleCacheKeyReflectsOtoChanges(t *testing.T) {
+	bank, entries := serviceFixture(t, 4)
+	source, err := sourceKey(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k1 := babbleCacheKey(bank, source)
+	otoPath := filepath.Join(bank, "oto.ini")
+	data, err := os.ReadFile(otoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(otoPath, append(data, []byte("\nunit0.wav=extra,0,150,0,50,20\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	k2 := babbleCacheKey(bank, source)
+	if k1 == k2 {
+		t.Fatalf("babbleCacheKey did not change after oto.ini edit: %s", k1)
 	}
 }
 
