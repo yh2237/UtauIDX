@@ -169,7 +169,7 @@ func TestServiceAutoSineSkipsRawEncoderAndReversal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := filepath.Join(cache, "babble", "oto-babble-v1-"+source)
+	dir := filepath.Join(cache, "babble", "oto-babble-v2-"+source)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}

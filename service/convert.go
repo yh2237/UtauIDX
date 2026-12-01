@@ -11,6 +11,7 @@ import (
 	"github.com/yh2237/UtauIDX/encoder"
 	"github.com/yh2237/UtauIDX/index"
 	"github.com/yh2237/UtauIDX/matcher"
+	"github.com/yh2237/UtauIDX/speechpool"
 	"github.com/yh2237/UtauIDX/vocoder"
 	"github.com/yh2237/gograd/dsp"
 )
@@ -80,15 +81,45 @@ func (s *Service) ConvertWithIndex(idx *index.Index, req ConvertRequest) (Conver
 	if err != nil {
 		return ConvertResult{}, err
 	}
-	analysis, err := vocoder.AnalyzeReference(s.cfg.World, req.Audio, req.SampleRate, frames, req.ReferenceF0, req.ReferenceF0FrameMS)
+	needWorldQuery := hasHybridBabbleLanes(idx)
+	var analysis vocoder.ReferenceAnalysis
+	if needWorldQuery {
+		analysis, err = vocoder.AnalyzeReferenceWithResynth(s.cfg.World, req.Audio, req.SampleRate, frames, req.ReferenceF0, req.ReferenceF0FrameMS)
+	} else {
+		analysis, err = vocoder.AnalyzeReference(s.cfg.World, req.Audio, req.SampleRate, frames, req.ReferenceF0, req.ReferenceF0FrameMS)
+	}
 	if err != nil {
 		return ConvertResult{}, err
 	}
+	var worldChannels map[string][]float32
+	if needWorldQuery && len(analysis.WorldAudio) > 0 {
+		worldKey := ""
+		if req.QueryKey != "" {
+			worldKey = req.QueryKey + "|world"
+		}
+		wCh, wDims, wFrames, wErr := s.extractQueryFeatures(idx, analysis.WorldAudio, analysis.SampleRate, worldKey)
+		if wErr != nil {
+			var pending *encoder.NeedInference
+			if errors.As(wErr, &pending) {
+				return ConvertResult{}, wErr
+			}
+			// Fall back cleanly to single-domain query if WORLD-domain extraction fails.
+		} else if wFrames >= frames {
+			for id, vals := range wCh {
+				wCh[id] = vals[:frames*wDims[id]]
+			}
+			worldChannels = wCh
+		}
+	}
 	if req.Warp != nil {
+		if worldChannels != nil {
+			analysisCopy := analysis
+			req.Warp(worldChannels, maps.Clone(dims), &analysisCopy)
+		}
 		req.Warp(channels, dims, &analysis)
 	}
 	vocoder.FillVoicedByLevel(analysis.F0, analysis.Levels, -35)
-	query := matcher.Query{Frames: analysis.Frames, Channels: channels, MouthStatic: analysis.MouthStatic, MouthDelta: analysis.MouthDelta, Level5ms: analysis.Levels}
+	query := matcher.Query{Frames: analysis.Frames, Channels: channels, WorldChannels: worldChannels, MouthStatic: analysis.MouthStatic, MouthDelta: analysis.MouthDelta, Level5ms: analysis.Levels}
 	profile := matcher.ComputeAutoProfile(idx, query)
 	config := vocoder.AutoSynthConfig(profile)
 	query.Voiced = analysis.Voiced20ms(config.UseSafeRefAP)
@@ -140,8 +171,30 @@ func pitchScale(req ConvertRequest) float64 {
 	return req.PitchScale
 }
 
+func hasHybridBabbleLanes(idx *index.Index) bool {
+	if idx == nil {
+		return false
+	}
+	hasWorld, hasOLA := false, false
+	for _, f := range idx.Files {
+		switch f.Layer {
+		case speechpool.LayerBabble:
+			hasWorld = true
+		case speechpool.LayerOLABabble:
+			hasOLA = true
+		}
+		if hasWorld && hasOLA {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) queryFeatures(idx *index.Index, req ConvertRequest) (map[string][]float32, map[string]int, int, error) {
-	key := req.QueryKey
+	return s.extractQueryFeatures(idx, req.Audio, req.SampleRate, req.QueryKey)
+}
+
+func (s *Service) extractQueryFeatures(idx *index.Index, audio []float64, sampleRate int, key string) (map[string][]float32, map[string]int, int, error) {
 	if key != "" {
 		s.queryMu.Lock()
 		for i, cached := range s.queries {
@@ -153,12 +206,12 @@ func (s *Service) queryFeatures(idx *index.Index, req ConvertRequest) (map[strin
 		}
 		s.queryMu.Unlock()
 	}
-	wav := make([]float32, len(req.Audio))
-	for i, sample := range req.Audio {
+	wav := make([]float32, len(audio))
+	for i, sample := range audio {
 		wav[i] = float32(sample)
 	}
-	if req.SampleRate != encoder.SampleRate {
-		wav = dsp.Resample(wav, req.SampleRate, encoder.SampleRate)
+	if sampleRate != encoder.SampleRate {
+		wav = dsp.Resample(wav, sampleRate, encoder.SampleRate)
 	}
 	channels := make(map[string][]float32)
 	dims := make(map[string]int)

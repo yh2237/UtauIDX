@@ -54,10 +54,13 @@ type Result struct {
 }
 
 type matchChannel struct {
-	packed *tensor.PackedB
-	values []float32
-	dims   int
-	weight float32
+	packed      *tensor.PackedB
+	values      []float32
+	worldValues []float32
+	worldScale  float32
+	worldShift  float32
+	dims        int
+	weight      float32
 }
 
 // Match scores frames in blocks while preserving continuity across block boundaries.
@@ -102,6 +105,8 @@ func Match(idx *index.Index, query Query, opts Options) (*Result, error) {
 		return nil, fmt.Errorf("matcher: no active channels shared by index and query")
 	}
 	normalizeWeights(effective, ids)
+	worldMask := hybridWorldLaneMask(idx)
+	hasWorldQuery := false
 	channels := make([]matchChannel, 0, len(ids))
 	maxDims := 0
 	for _, id := range ids {
@@ -110,6 +115,10 @@ func Match(idx *index.Index, query Query, opts Options) (*Result, error) {
 			return nil, err
 		}
 		channel.weight = float32(effective[id])
+		if worldMask != nil && len(channel.worldValues) >= query.Frames*channel.dims {
+			channel.worldScale, channel.worldShift = calibrateWorldLane(channel.packed, idx.Frames, channel.dims, channel.values, channel.worldValues, query.Frames, worldMask)
+			hasWorldQuery = true
+		}
 		maxDims = max(maxDims, channel.dims)
 		channels = append(channels, channel)
 	}
@@ -170,6 +179,10 @@ func Match(idx *index.Index, query Query, opts Options) (*Result, error) {
 	if len(channels) > 1 {
 		chanSim = make([]float32, len(sim))
 	}
+	var worldSim []float32
+	if hasWorldQuery {
+		worldSim = make([]float32, len(sim))
+	}
 	norm := make([]float32, blockRows*maxDims)
 	_, revMask := reversedFrameMask(idx)
 	var skipMask []bool
@@ -196,15 +209,31 @@ func Match(idx *index.Index, query Query, opts Options) (*Result, error) {
 		block := sim[:rows*n]
 		for channelIndex, ch := range channels {
 			normalizeBlock(norm, ch.values, first, rows, ch.dims)
+			target := block
+			if channelIndex > 0 {
+				target = chanSim[:len(block)]
+			}
+			tensor.SGEMMPacked(target, norm[:rows*ch.dims], ch.packed, rows, 1)
+			if worldMask != nil && len(ch.worldValues) >= query.Frames*ch.dims {
+				normalizeBlock(norm, ch.worldValues, first, rows, ch.dims)
+				ws := worldSim[:len(block)]
+				tensor.SGEMMPacked(ws, norm[:rows*ch.dims], ch.packed, rows, 1)
+				for r := range rows {
+					rowOff := r * n
+					for j := range n {
+						if worldMask[j] {
+							target[rowOff+j] = ws[rowOff+j]*ch.worldScale + ch.worldShift
+						}
+					}
+				}
+			}
 			if channelIndex == 0 {
-				tensor.SGEMMPacked(block, norm[:rows*ch.dims], ch.packed, rows, 1)
 				for i := range block {
 					block[i] *= ch.weight
 				}
 			} else {
-				tensor.SGEMMPacked(chanSim[:len(block)], norm[:rows*ch.dims], ch.packed, rows, 1)
 				for i := range block {
-					block[i] += ch.weight * chanSim[i]
+					block[i] += ch.weight * target[i]
 				}
 			}
 		}
@@ -246,6 +275,9 @@ func resolveChannel(idx *index.Index, query Query, id string) (matchChannel, err
 	default:
 		ch.packed, _ = idx.PackedChannel(id)
 		ch.values, ch.dims = query.Channels[id], idx.ChannelDims(id)
+		if query.WorldChannels != nil {
+			ch.worldValues = query.WorldChannels[id]
+		}
 	}
 	if ch.packed == nil || ch.dims <= 0 || query.Frames > len(ch.values)/ch.dims {
 		return matchChannel{}, fmt.Errorf("matcher: missing or short active channel %q", id)
@@ -444,4 +476,95 @@ func selectionStats(idx *index.Index, nearest [][]int) SelectStats {
 		stats.MeanRunFrames = float64(stats.Frames) / float64(stats.Runs)
 	}
 	return stats
+}
+
+// hybridWorldLaneMask returns a per-frame mask marking LayerBabble frames only when
+// the index contains both LayerBabble (WORLD) and LayerOLABabble (time-domain OLA) frames.
+func hybridWorldLaneMask(idx *index.Index) []bool {
+	if idx == nil || len(idx.Files) == 0 || idx.Frames <= 0 {
+		return nil
+	}
+	hasWorld, hasOLA := false, false
+	for _, f := range idx.Files {
+		switch f.Layer {
+		case speechpool.LayerBabble:
+			hasWorld = true
+		case speechpool.LayerOLABabble:
+			hasOLA = true
+		}
+	}
+	if !hasWorld || !hasOLA {
+		return nil
+	}
+	mask := make([]bool, idx.Frames)
+	worldCount, olaCount := 0, 0
+	for j, id := range idx.FileID {
+		if id < 0 || int(id) >= len(idx.Files) {
+			continue
+		}
+		switch idx.Files[id].Layer {
+		case speechpool.LayerBabble:
+			mask[j] = true
+			worldCount++
+		case speechpool.LayerOLABabble:
+			olaCount++
+		}
+	}
+	if worldCount == 0 || olaCount == 0 {
+		return nil
+	}
+	return mask
+}
+
+// calibrateWorldLane computes an affine transform (scale, shift) aligning the WORLD lane's
+// per-frame top-1 similarity distribution (under worldVals) to the OLA lane's (under rawVals).
+func calibrateWorldLane(packed *tensor.PackedB, indexFrames, dims int, rawVals, worldVals []float32, queryFrames int, worldMask []bool) (float32, float32) {
+	if packed == nil || indexFrames <= 0 || dims <= 0 || queryFrames <= 0 || len(worldMask) != indexFrames {
+		return 1, 0
+	}
+	const blockRows = 64
+	norm := make([]float32, min(queryFrames, blockRows)*dims)
+	rawSim := make([]float32, min(queryFrames, blockRows)*indexFrames)
+	worldSim := make([]float32, min(queryFrames, blockRows)*indexFrames)
+	var oSum, oSq, wSum, wSq float64
+	var count int
+	for first := 0; first < queryFrames; first += blockRows {
+		rows := min(blockRows, queryFrames-first)
+		normalizeBlock(norm, rawVals, first, rows, dims)
+		tensor.SGEMMPacked(rawSim[:rows*indexFrames], norm[:rows*dims], packed, rows, 1)
+		normalizeBlock(norm, worldVals, first, rows, dims)
+		tensor.SGEMMPacked(worldSim[:rows*indexFrames], norm[:rows*dims], packed, rows, 1)
+		for r := range rows {
+			off := r * indexFrames
+			oMax, wMax := float32(-1e9), float32(-1e9)
+			for j := range indexFrames {
+				if worldMask[j] {
+					if v := worldSim[off+j]; v > wMax {
+						wMax = v
+					}
+				} else {
+					if v := rawSim[off+j]; v > oMax {
+						oMax = v
+					}
+				}
+			}
+			if oMax > -1e8 && wMax > -1e8 {
+				oSum += float64(oMax)
+				oSq += float64(oMax) * float64(oMax)
+				wSum += float64(wMax)
+				wSq += float64(wMax) * float64(wMax)
+				count++
+			}
+		}
+	}
+	if count == 0 {
+		return 1, 0
+	}
+	oMean := oSum / float64(count)
+	wMean := wSum / float64(count)
+	oStd := math.Sqrt(max(1e-6, oSq/float64(count)-oMean*oMean))
+	wStd := math.Sqrt(max(1e-6, wSq/float64(count)-wMean*wMean))
+	scale := float32(math.Max(0.7, math.Min(1.3, oStd/wStd)))
+	shift := float32(oMean) - scale*float32(wMean)
+	return scale, shift
 }

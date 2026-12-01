@@ -630,6 +630,11 @@ func analyzeWorld(world World, audio *recordingAudio, rate int, startMS, endMS f
 		levels[row] = code[0]
 	}
 	quietCut := worldcodec.Percentile(levels, 95) - QuietMarginC0
+	consCut := quietCut - 3.0
+	hfLo := max(0, int(math.Floor(4000.0*float64(fftSize)/float64(rate))))
+	hfHi := min(bins-1, int(math.Ceil(8000.0*float64(fftSize)/float64(rate))))
+	lfLo := max(0, int(math.Floor(100.0*float64(fftSize)/float64(rate))))
+	lfHi := min(bins-1, int(math.Ceil(2000.0*float64(fftSize)/float64(rate))))
 	apCode := make([]float64, part.APBands)
 	for frame := range frames {
 		center := (float64(frame) + 0.5) * FrameMS
@@ -638,8 +643,27 @@ func analyzeWorld(world World, audio *recordingAudio, rate int, startMS, endMS f
 		}
 		first := frame * SubFrames
 		loud := false
-		for _, level := range levels[first : first+SubFrames] {
-			loud = loud || level >= quietCut
+		for row := first; row < first+SubFrames; row++ {
+			if levels[row] >= quietCut {
+				loud = true
+				break
+			}
+			if f0[row] <= 0 && levels[row] >= consCut && hfHi >= hfLo && lfHi >= lfLo {
+				spRow := spectrum[row*bins : (row+1)*bins]
+				var hf, lf float64
+				for b := hfLo; b <= hfHi; b++ {
+					hf += spRow[b]
+				}
+				for b := lfLo; b <= lfHi; b++ {
+					lf += spRow[b]
+				}
+				hf /= float64(hfHi - hfLo + 1)
+				lf /= float64(lfHi - lfLo + 1)
+				if hf > 1e-6 && hf > 0.20*lf {
+					loud = true
+					break
+				}
+			}
 		}
 		if !loud {
 			continue

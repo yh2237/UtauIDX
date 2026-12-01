@@ -22,6 +22,7 @@ type ReferenceAnalysis struct {
 	MouthStatic []float32 // 12 values per 20 ms frame
 	MouthDelta  []float32 // 12 values per 20 ms frame
 	IsUV20      []bool    // 20 ms unvoiced mask derived from spectral energy
+	WorldAudio  []float64 // optional 1x WORLD resynthesis at SampleRate (populated by AnalyzeReferenceWithResynth)
 }
 
 // Voiced20ms uses the same F0 gating as synthesis.
@@ -39,6 +40,17 @@ func (a ReferenceAnalysis) Voiced20ms(useSafeRefAP bool) []bool {
 
 // AnalyzeReference extracts levels, pitch, sibilant cues, and Mouth features.
 func AnalyzeReference(world index.World, refSamples []float64, refRate int, frames int, externalF0 []float32, externalF0FrameMS float64) (ReferenceAnalysis, error) {
+	return analyzeReference(world, refSamples, refRate, frames, externalF0, externalF0FrameMS, false)
+}
+
+// AnalyzeReferenceWithResynth runs AnalyzeReference and also produces a 1x WORLD
+// resynthesis of the reference audio (stored in WorldAudio at SampleRate) for
+// domain-matched feature extraction against WORLD-rendered babble lanes.
+func AnalyzeReferenceWithResynth(world index.World, refSamples []float64, refRate int, frames int, externalF0 []float32, externalF0FrameMS float64) (ReferenceAnalysis, error) {
+	return analyzeReference(world, refSamples, refRate, frames, externalF0, externalF0FrameMS, true)
+}
+
+func analyzeReference(world index.World, refSamples []float64, refRate int, frames int, externalF0 []float32, externalF0FrameMS float64, resynth bool) (ReferenceAnalysis, error) {
 	if world == nil || len(refSamples) == 0 || refRate <= 0 || frames <= 0 ||
 		frames > math.MaxInt/(worldcodec.SubFrames*worldcodec.MouthDims) {
 		return ReferenceAnalysis{}, fmt.Errorf("vocoder: invalid reference analysis input")
@@ -139,10 +151,19 @@ func AnalyzeReference(world index.World, refSamples []float64, refRate int, fram
 		copy(f0, harvestF0)
 	}
 	FillVoicedByLevel(f0, levels, -35)
+	var worldAudio []float64
+	if resynth {
+		syn, err := world.Synthesize(harvestF0, spectrum, ap, fftSize, analysisRate, worldcodec.WorldFrameMS)
+		if err != nil {
+			return ReferenceAnalysis{}, fmt.Errorf("vocoder: resynthesize reference: %w", err)
+		}
+		worldAudio = syn
+	}
 	return ReferenceAnalysis{
 		Frames: frames, SampleRate: analysisRate, FFTSize: fftSize,
 		F0: f0, SafeRefAP: safeAP, Levels: levels,
 		MouthStatic: static, MouthDelta: delta, IsUV20: isUV20,
+		WorldAudio: worldAudio,
 	}, nil
 }
 

@@ -43,7 +43,7 @@ func sourceKey(entries []speechpool.Entry) (string, error) {
 
 func cacheKey(spec IndexSpec, source string, models []encoder.Encoder, mode speechpool.PoolMode, reversed bool) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%s\x00%t", filepath.Clean(spec.BankRoot), spec.Color, spec.Tone, source, mode, reversed)
+	fmt.Fprintf(h, "hybrid-v2\x00%s\x00%s\x00%s\x00%s\x00%s\x00%t", filepath.Clean(spec.BankRoot), spec.Color, spec.Tone, source, mode, reversed)
 	for _, model := range models {
 		fmt.Fprintf(h, "\x00%s:%d", model.ID(), model.Dims())
 	}
@@ -246,24 +246,27 @@ func (s *Service) build(ctx context.Context, spec IndexSpec, force bool, mode sp
 	return out, nil
 }
 
+type hybridBabbleManifest struct {
+	World speechpool.BabbleSummary `json:"world"`
+	OLA   speechpool.BabbleSummary `json:"ola"`
+	Files []string                 `json:"files,omitempty"` // legacy single-lane compatibility
+}
+
 func (s *Service) babbleEntries(ctx context.Context, bankRoot, source string, files []speechpool.Entry, report func(Stage, int, int)) ([]speechpool.Entry, error) {
-	dir := filepath.Join(s.cfg.CacheDir, "babble", "oto-babble-v1-"+source)
+	dir := filepath.Join(s.cfg.CacheDir, "babble", "oto-babble-v2-"+source)
 	if s.cfg.CacheDir == "" {
-		dir = filepath.Join(bankRoot, ".utauidx-babble-"+source)
+		dir = filepath.Join(bankRoot, ".utauidx-babble-v2-"+source)
 	}
 	summaryPath := filepath.Join(dir, "babble_summary.json")
-	var summary speechpool.BabbleSummary
 	if data, err := os.ReadFile(summaryPath); err == nil {
-		if json.Unmarshal(data, &summary) == nil && len(summary.Files) > 0 {
-			all := true
-			for _, file := range summary.Files {
-				if _, err := os.Stat(file); err != nil {
-					all = false
-					break
+		var manifest hybridBabbleManifest
+		if json.Unmarshal(data, &manifest) == nil {
+			if len(manifest.World.Files) > 0 || len(manifest.OLA.Files) > 0 {
+				if allFilesExist(manifest.World.Files) && allFilesExist(manifest.OLA.Files) {
+					return hybridBabbleEntries(manifest.World.Files, manifest.OLA.Files), nil
 				}
-			}
-			if all {
-				return babbleFileEntries(summary.Files), nil
+			} else if len(manifest.Files) > 0 && allFilesExist(manifest.Files) {
+				return babbleFileEntries(manifest.Files, speechpool.LayerBabble), nil
 			}
 		}
 	}
@@ -276,22 +279,50 @@ func (s *Service) babbleEntries(ctx context.Context, bankRoot, source string, fi
 			paths = append(paths, file.Path)
 		}
 	}
-	var err error
-	summary, err = speechpool.GenerateBabble(ctx, speechpool.BabbleOptions{BankDir: bankRoot, World: s.cfg.World, Renderer: s.cfg.Renderer, OutDir: dir, TargetSec: 180, SourcePaths: paths, Progress: func(done, total int) { report(StageBabble, done, total) }})
+	worldSummary, err := speechpool.GenerateBabble(ctx, speechpool.BabbleOptions{
+		BankDir: bankRoot, World: s.cfg.World, Renderer: s.cfg.Renderer, OutDir: dir,
+		TargetSec: 90, Seed: 42, SourcePaths: paths,
+		Progress: func(done, total int) { report(StageBabble, done, max(1, total*2)) },
+	})
 	if err != nil {
 		return nil, err
 	}
-	if err := atomicfile.Write(summaryPath, func(w io.Writer) error { return json.NewEncoder(w).Encode(summary) }); err != nil {
+	olaSummary, err := speechpool.GenerateOLABabble(ctx, speechpool.BabbleOptions{
+		BankDir: bankRoot, OutDir: dir,
+		TargetSec: 90, Seed: 137, SourcePaths: paths,
+		Progress: func(done, total int) { report(StageBabble, total+done, max(1, total*2)) },
+	})
+	if err != nil {
 		return nil, err
 	}
-	return babbleFileEntries(summary.Files), nil
+	manifest := hybridBabbleManifest{World: worldSummary, OLA: olaSummary}
+	if err := atomicfile.Write(summaryPath, func(w io.Writer) error { return json.NewEncoder(w).Encode(manifest) }); err != nil {
+		return nil, err
+	}
+	return hybridBabbleEntries(worldSummary.Files, olaSummary.Files), nil
 }
 
-func babbleFileEntries(paths []string) []speechpool.Entry {
+func allFilesExist(paths []string) bool {
+	for _, file := range paths {
+		if _, err := os.Stat(file); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func hybridBabbleEntries(worldPaths, olaPaths []string) []speechpool.Entry {
+	entries := make([]speechpool.Entry, 0, len(worldPaths)+len(olaPaths))
+	entries = append(entries, babbleFileEntries(worldPaths, speechpool.LayerBabble)...)
+	entries = append(entries, babbleFileEntries(olaPaths, speechpool.LayerOLABabble)...)
+	return entries
+}
+
+func babbleFileEntries(paths []string, layer speechpool.Layer) []speechpool.Entry {
 	entries := make([]speechpool.Entry, 0, len(paths))
 	for _, path := range paths {
 		if strings.EqualFold(filepath.Ext(path), ".wav") {
-			entries = append(entries, speechpool.Entry{Path: path, Layer: speechpool.LayerBabble})
+			entries = append(entries, speechpool.Entry{Path: path, Layer: layer})
 		}
 	}
 	return entries

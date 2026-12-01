@@ -17,9 +17,10 @@ import (
 type Layer string
 
 const (
-	LayerRaw    Layer = "raw"
-	LayerBabble Layer = "babble"
-	LayerSpeech Layer = "speech"
+	LayerRaw       Layer = "raw"
+	LayerBabble    Layer = "babble"
+	LayerOLABabble Layer = "ola_babble"
+	LayerSpeech    Layer = "speech"
 )
 
 // PoolMode determines how raw and babble entries are selected.

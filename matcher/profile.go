@@ -26,12 +26,13 @@ const (
 
 // Query holds row-major features on the 20 ms grid and optional 5 ms levels.
 type Query struct {
-	Frames      int
-	Channels    map[string][]float32
-	MouthStatic []float32 // 12 values per frame
-	MouthDelta  []float32 // 12 values per frame
-	Voiced      []bool    // nil disables the voicing penalty
-	Level5ms    []float64 // dB relative to p95
+	Frames        int
+	Channels      map[string][]float32
+	WorldChannels map[string][]float32 // optional WORLD-resynthesized query features for LayerBabble in hybrid indices
+	MouthStatic   []float32            // 12 values per frame
+	MouthDelta    []float32            // 12 values per frame
+	Voiced        []bool               // nil disables the voicing penalty
+	Level5ms      []float64            // dB relative to p95
 }
 
 type AutoProfile struct {
